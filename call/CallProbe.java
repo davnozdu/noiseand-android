@@ -181,6 +181,7 @@ public class CallProbe {
                     if (action==1) {
                         if (!armed) require(ARMED.createNewFile(),"Watchdog unavailable");
                         armed=true;
+                        delivered=0;
                         sinceSwitch=0;
                         am.setParameters(MODE+"11");
                     } else if (action<0) {
@@ -200,7 +201,7 @@ public class CallProbe {
             if (capture || offline) require(input>0 && output>0,"No signal");
             if (bridge) {
                 System.out.println("signalBlocksAfterSwitch="+delivered);
-                require(armed && delivered>0,"No signal after TX switch");
+                require(guard.active && delivered>0,"No signal after TX switch");
             }
             if (playback) {
                 int frames=track.getPlaybackHeadPosition();
