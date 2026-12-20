@@ -1,0 +1,14 @@
+/artifacts/
+/build/
+/models/
+/module/lib/
+/module/models/
+/module/zygisk/
+*.keystore
+*.jks
+*.f32
+__pycache__/
+.venv/
+.DS_Store
+/audio-inspect.txt
+/effect-inspect.txt

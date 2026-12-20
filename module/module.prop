@@ -1,0 +1,6 @@
+id=noiseand
+name=NoiseAnd · Native microphone denoiser (experimental)
+version=0.1.0-alpha
+versionCode=1
+author=davnozdu
+description=Native Fast-DPDFNet INT8 for Java AudioRecord capture through Zygisk. 40ms chunks, one CPU thread, no background capture. MediaRecorder, native AAudio and cellular uplink are not covered. ARM64 only.
