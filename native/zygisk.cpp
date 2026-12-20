@@ -4,11 +4,14 @@
 #include <android/dlext.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <memory>
@@ -18,20 +21,68 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,"NoiseAnd",__VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR,"NoiseAnd",__VA_ARGS__)
 namespace {
-const void* model=nullptr;
+// Mapped in preAppSpecialize (lazy, shared page cache). ONNX Runtime itself is only
+// loaded, and the session only built, the first time this process starts a capture.
+const void* modelData=nullptr;
 size_t modelSize=0;
+int ortFd=-1;          // module's libonnxruntime.so, kept open for the deferred dlopen
+void* ortLib=nullptr;  // set when ORT had to be loaded eagerly
 jfieldID handle=nullptr,formatField=nullptr;
 jmethodID getSampleRateMid=nullptr,getChannelCountMid=nullptr,getFormatMid=nullptr,getSourceMid=nullptr;
-static int intFieldOrGetter(JNIEnv* env,jobject obj,jfieldID field,jmethodID getter) {
-    if(getter) return env->CallIntMethod(obj,getter);
-    return field?env->GetIntField(obj,field):0;
+
+enum class Load {Idle,Loading,Ready,Failed};
+std::mutex modelMutex;
+std::condition_variable modelLoaded;
+Load loadState=Load::Idle;
+std::shared_ptr<noise::Model> sharedModel;
+
+void* openRuntime() {
+    if(ortLib) return ortLib;
+    if(ortFd<0) return nullptr;
+    android_dlextinfo info{};info.flags=ANDROID_DLEXT_USE_LIBRARY_FD;info.library_fd=ortFd;
+    void* lib=android_dlopen_ext("libnoiseand_ort.so",RTLD_NOW|RTLD_LOCAL,&info);
+    if(!lib) {const char* e=dlerror();LOGE("Runtime load failed: %s",e?e:"unknown");}
+    return lib;
 }
+void loadModel() {
+    std::shared_ptr<noise::Model> model;
+    auto t=std::chrono::steady_clock::now();
+    try {
+        void* lib=openRuntime();
+        if(!lib) throw std::runtime_error("ONNX Runtime unavailable");
+        noise::initRuntime(lib);
+        model=std::make_shared<noise::Model>(modelData,modelSize);
+        LOGI("Model ready pid=%d ms=%.1f",getpid(),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count());
+    } catch(const std::exception& e) {LOGE("Model load failed: %s",e.what());}
+    {
+        std::lock_guard<std::mutex> guard(modelMutex);
+        if(ortFd>=0) {close(ortFd);ortFd=-1;}
+        sharedModel=model;
+        loadState=model?Load::Ready:Load::Failed;
+    }
+    modelLoaded.notify_all();
+}
+// The session is built once per process on a background thread. wait=true blocks until
+// it is ready; wait=false never blocks (the capture passes audio through unchanged until
+// the load finishes).
+std::shared_ptr<noise::Model> acquireModel(bool wait) {
+    std::unique_lock<std::mutex> lock(modelMutex);
+    if(loadState==Load::Idle) {
+        loadState=Load::Loading;
+        try {std::thread(loadModel).detach();}
+        catch(const std::exception& e) {loadState=Load::Failed;LOGE("Cannot start model loader: %s",e.what());}
+    }
+    if(wait) modelLoaded.wait(lock,[]{return loadState!=Load::Loading;});
+    return loadState==Load::Ready?sharedModel:nullptr;
+}
+
 struct State {
     std::mutex mutex;
     std::unique_ptr<noise::Stream> stream;
     std::vector<float> scratch;
+    int format=0;
     bool failed=false;
-    uint64_t samples=0;
+    uint64_t samples=0,skipped=0;
     double processingMs=0;
 };
 std::mutex statesMutex;
@@ -43,43 +94,69 @@ DirectRead readDirect=nullptr;
 jint (*startOrig)(JNIEnv*,jobject,jint,jint)=nullptr;
 void (*stopOrig)(JNIEnv*,jobject)=nullptr;
 void (*releaseOrig)(JNIEnv*,jobject)=nullptr;
+void (*finalizeOrig)(JNIEnv*,jobject)=nullptr;
 
-std::shared_ptr<State> stateFor(JNIEnv* env,jobject obj) {
-    if(!model || env->ExceptionCheck()) return {};
-    jlong id=env->GetLongField(obj,handle);
+int callInt(JNIEnv* env,jobject obj,jmethodID mid) {
+    jint v=env->CallIntMethod(obj,mid);
+    if(env->ExceptionCheck()) {env->ExceptionClear();return -1;}
+    return v;
+}
+jlong handleOf(JNIEnv* env,jobject obj) {
+    if(env->ExceptionCheck()) return 0;
+    return env->GetLongField(obj,handle);
+}
+std::shared_ptr<State> stateFor(JNIEnv* env,jobject obj,bool waitForModel=false) {
+    if(!modelData) return {};
+    jlong id=handleOf(env,obj);
     if(!id) return {};
-    std::lock_guard<std::mutex> guard(statesMutex);
-    auto it=states.find(id);if(it!=states.end()) return it->second;
-    if(states.size()>=8) return {};
+    {
+        std::lock_guard<std::mutex> guard(statesMutex);
+        auto it=states.find(id);if(it!=states.end()) return it->second;
+        if(states.size()>=8) return {};
+    }
+    auto model=acquireModel(waitForModel);
+    if(!model) return {};
+    // Built outside statesMutex: the getters call into Java.
     auto state=std::make_shared<State>();
-    int rate=intFieldOrGetter(env,obj,nullptr,getSampleRateMid),ch=intFieldOrGetter(env,obj,nullptr,getChannelCountMid);
-    int fmt=intFieldOrGetter(env,obj,formatField,getFormatMid);
-    int source=intFieldOrGetter(env,obj,nullptr,getSourceMid);
+    int rate=callInt(env,obj,getSampleRateMid),ch=callInt(env,obj,getChannelCountMid);
+    int fmt=getFormatMid?callInt(env,obj,getFormatMid):env->GetIntField(obj,formatField);
+    int source=callInt(env,obj,getSourceMid);
+    state->format=fmt;
     bool mic=source==0||source==1||source==5||source==6||source==7||source==9||source==10;
     if(!mic||(fmt!=2&&fmt!=3&&fmt!=4)||rate<8000||rate>96000||ch<1||ch>8) {
-        state->failed=true;LOGI("Bypass unsupported rate=%d channels=%d format=%d",rate,ch,fmt);
+        state->failed=true;LOGI("Bypass unsupported source=%d rate=%d channels=%d format=%d",source,rate,ch,fmt);
     } else try {
-        state->stream=std::make_unique<noise::Stream>(model,modelSize,rate,ch);
+        state->stream=std::make_unique<noise::Stream>(model,rate,ch);
         state->scratch.reserve(size_t(rate)*ch/5);
         LOGI("Capture ready pid=%d rate=%d channels=%d format=%d",getpid(),rate,ch,fmt);
     } catch(const std::exception& e){state->failed=true;LOGE("Engine bypass: %s",e.what());}
-    states.emplace(id,state);return state;
+    std::lock_guard<std::mutex> guard(statesMutex);
+    if(states.size()>=8) return {};
+    return states.emplace(id,state).first->second;  // keeps a concurrent winner, if any
 }
 void forget(JNIEnv* env,jobject obj) {
-    jlong id=env->GetLongField(obj,handle);
-    std::lock_guard<std::mutex> guard(statesMutex);
-    auto it=states.find(id);
-    if(it!=states.end()) {
-        auto s=it->second;
-        std::lock_guard<std::mutex> stateGuard(s->mutex);
-        LOGI("Capture finished samples=%llu processing_ms=%.2f bypass=%d",(unsigned long long)s->samples,s->processingMs,s->failed);
-        states.erase(it);
+    jlong id=handleOf(env,obj);
+    if(!id) return;
+    std::shared_ptr<State> s;
+    {
+        std::lock_guard<std::mutex> guard(statesMutex);
+        auto it=states.find(id);
+        if(it==states.end()) return;
+        s=std::move(it->second);states.erase(it);
     }
+    // statesMutex is released first so other captures are not blocked behind a read
+    // that is still inside the model on this state.
+    std::lock_guard<std::mutex> stateGuard(s->mutex);
+    LOGI("Capture finished samples=%llu skipped=%llu processing_ms=%.2f bypass=%d",
+         (unsigned long long)s->samples,(unsigned long long)s->skipped,s->processingMs,s->failed);
 }
-bool run(State& state,void* pcm,size_t bytes,int fmt) {
+bool run(State& state,void* pcm,size_t bytes) {
     if(state.failed||!state.stream) return false;
+    int fmt=state.format;
     int size=fmt==4?4:fmt==2?2:1;
-    if(bytes%size) return false;
+    // A read never ends mid-sample in practice (AudioRecord returns whole frames); if it
+    // does, keep this buffer untouched rather than disabling the capture.
+    if(bytes%size) {++state.skipped;return false;}
     int internalFmt=fmt==2?1:fmt==3?2:4;
     try {
         auto t=std::chrono::steady_clock::now();
@@ -92,6 +169,7 @@ bool run(State& state,void* pcm,size_t bytes,int fmt) {
     }
 }
 template<int Unit> jint arrayHook(ArrayRead orig,JNIEnv* env,jobject obj,jarray data,jint off,jint len,jboolean blocking) {
+    if(!orig) return -3;  // AudioRecord.ERROR_INVALID_OPERATION; unreachable when hooked
     jint n=orig(env,obj,data,off,len,blocking);
     if(n<=0||env->ExceptionCheck()) return n;
     auto state=stateFor(env,obj);if(!state) return n;
@@ -104,8 +182,7 @@ template<int Unit> jint arrayHook(ArrayRead orig,JNIEnv* env,jobject obj,jarray 
     if constexpr(Unit==2) env->GetShortArrayRegion(static_cast<jshortArray>(data),off,n,static_cast<jshort*>(pcm));
     if constexpr(Unit==4) env->GetFloatArrayRegion(static_cast<jfloatArray>(data),off,n,static_cast<jfloat*>(pcm));
     if(env->ExceptionCheck()) return n;
-    int fmt=intFieldOrGetter(env,obj,formatField,getFormatMid);
-    if(run(*state,pcm,bytes,fmt)) {
+    if(run(*state,pcm,bytes)) {
         if constexpr(Unit==1) env->SetByteArrayRegion(static_cast<jbyteArray>(data),off,n,static_cast<jbyte*>(pcm));
         if constexpr(Unit==2) env->SetShortArrayRegion(static_cast<jshortArray>(data),off,n,static_cast<jshort*>(pcm));
         if constexpr(Unit==4) env->SetFloatArrayRegion(static_cast<jfloatArray>(data),off,n,static_cast<jfloat*>(pcm));
@@ -116,6 +193,7 @@ jint byteHook(JNIEnv* e,jobject o,jarray a,jint off,jint n,jboolean b){return ar
 jint shortHook(JNIEnv* e,jobject o,jarray a,jint off,jint n,jboolean b){return arrayHook<2>(readShort,e,o,a,off,n,b);}
 jint floatHook(JNIEnv* e,jobject o,jarray a,jint off,jint n,jboolean b){return arrayHook<4>(readFloat,e,o,a,off,n,b);}
 jint directHook(JNIEnv* e,jobject o,jobject data,jint len,jboolean b) {
+    if(!readDirect) return -3;
     jint n=readDirect(e,o,data,len,b);
     if(n<=0||e->ExceptionCheck()) return n;
     void* address=e->GetDirectBufferAddress(data);if(!address) return n;
@@ -124,18 +202,31 @@ jint directHook(JNIEnv* e,jobject o,jobject data,jint len,jboolean b) {
     if(state->failed) return n;
     try {state->scratch.resize((size_t(n)+3)/4);}catch(...){state->failed=true;return n;}
     memcpy(state->scratch.data(),address,n);
-    if(run(*state,state->scratch.data(),n,intFieldOrGetter(e,o,formatField,getFormatMid))) memcpy(address,state->scratch.data(),n);
+    if(run(*state,state->scratch.data(),n)) memcpy(address,state->scratch.data(),n);
     return n;
 }
 jint startHook(JNIEnv* e,jobject o,jint a,jint b) {
-    forget(e,o);stateFor(e,o);
-    return startOrig(e,o,a,b);
+    // Fresh stream per start. The first start in a process also triggers the one-time
+    // model load. Waiting here, before the original start, loses no audio, so worker
+    // threads wait; the main thread must not (jank/ANR), so a capture started from it
+    // passes audio through until the background load completes and then switches over.
+    forget(e,o);stateFor(e,o,gettid()!=getpid());
+    return startOrig?startOrig(e,o,a,b):-3;
 }
-void stopHook(JNIEnv* e,jobject o){stopOrig(e,o);forget(e,o);}
-void releaseHook(JNIEnv* e,jobject o){forget(e,o);releaseOrig(e,o);}
+void stopHook(JNIEnv* e,jobject o){if(stopOrig)stopOrig(e,o);forget(e,o);}
+void releaseHook(JNIEnv* e,jobject o){forget(e,o);if(releaseOrig)releaseOrig(e,o);}
+// Current frameworks route finalize() through release(), older ones call native_finalize
+// directly; cover both so a record that is never released cannot pin a slot.
+void finalizeHook(JNIEnv* e,jobject o){forget(e,o);if(finalizeOrig)finalizeOrig(e,o);}
 
 class NoiseModule:public zygisk::ModuleBase {
     zygisk::Api* api=nullptr;JNIEnv* env=nullptr;
+    void unload() {
+        if(modelData) {munmap(const_cast<void*>(modelData),modelSize);modelData=nullptr;modelSize=0;}
+        if(ortFd>=0) {close(ortFd);ortFd=-1;}
+        if(ortLib) {dlclose(ortLib);ortLib=nullptr;}
+        api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+    }
 public:
     void onLoad(zygisk::Api* a,JNIEnv* e)override{api=a;env=e;}
     void preServerSpecialize(zygisk::ServerSpecializeArgs*)override{api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);}
@@ -149,45 +240,68 @@ public:
         int dir=api->getModuleDir();
         if(dir<0) {api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);return;}
         int libfd=openat(dir,"lib/libonnxruntime.so",O_RDONLY|O_CLOEXEC);
-        int fd=openat(dir,"models/active.onnx",O_RDONLY|O_CLOEXEC);close(dir);
+        int libErr=errno;
+        int fd=openat(dir,"models/active.onnx",O_RDONLY|O_CLOEXEC);
+        int modelErr=errno;
+        close(dir);
         if(libfd<0||fd<0) {
-            LOGE("Cannot open runtime/model errno=%d",errno);
-            if(libfd>=0)close(libfd);if(fd>=0)close(fd);
+            LOGE("Cannot open runtime/model errno=%d",libfd<0?libErr:modelErr);
+            if(libfd>=0)close(libfd);
+            if(fd>=0)close(fd);
             api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);return;
         }
-        android_dlextinfo info{};info.flags=ANDROID_DLEXT_USE_LIBRARY_FD;info.library_fd=libfd;
-        void* lib=android_dlopen_ext("libnoiseand_ort.so",RTLD_NOW|RTLD_LOCAL,&info);close(libfd);
         struct stat st{};
-        if(!lib||fstat(fd,&st)||st.st_size<100000) {
-            LOGE("Runtime load failed: %s",dlerror());close(fd);
+        if(fstat(fd,&st)||st.st_size<100000) {
+            LOGE("Model file invalid size=%lld",(long long)st.st_size);close(fd);close(libfd);
             api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);return;
         }
-        modelSize=size_t(st.st_size);model=mmap(nullptr,modelSize,PROT_READ,MAP_PRIVATE,fd,0);close(fd);
-        if(model==MAP_FAILED) {model=nullptr;api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);return;}
-        try{noise::initRuntime(lib);}catch(const std::exception& e) {
-            LOGE("Runtime init failed: %s",e.what());api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);return;
+        modelSize=size_t(st.st_size);
+        void* mapped=mmap(nullptr,modelSize,PROT_READ,MAP_PRIVATE,fd,0);close(fd);
+        if(mapped==MAP_FAILED) {
+            LOGE("Model mmap failed errno=%d",errno);modelSize=0;close(libfd);
+            api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);return;
+        }
+        modelData=mapped;
+        // The module dir is unreachable after specialization, so keep the runtime fd and
+        // load ORT only if this app ever records. Zygisk closes module fds unless exempted;
+        // without exemptFd (older Zygisk API) fall back to loading ORT right away.
+        if(api->exemptFd(libfd)) {
+            ortFd=libfd;
+        } else {
+            android_dlextinfo info{};info.flags=ANDROID_DLEXT_USE_LIBRARY_FD;info.library_fd=libfd;
+            ortLib=android_dlopen_ext("libnoiseand_ort.so",RTLD_NOW|RTLD_LOCAL,&info);close(libfd);
+            if(!ortLib) {const char* e=dlerror();LOGE("Runtime load failed: %s",e?e:"unknown");unload();return;}
         }
         jclass cls=env->FindClass("android/media/AudioRecord");
+        if(env->ExceptionCheck()) {env->ExceptionClear();cls=nullptr;}
         if(cls) {
+            // Every lookup clears its own NoSuchMethod/FieldError: issuing further JNI calls
+            // with an exception pending is undefined (and aborts under CheckJNI).
+            auto method=[&](const char* name,const char* sig)->jmethodID {
+                jmethodID m=env->GetMethodID(cls,name,sig);
+                if(env->ExceptionCheck()) {env->ExceptionClear();return nullptr;}
+                return m;
+            };
+            auto field=[&](const char* name,const char* sig)->jfieldID {
+                jfieldID f=env->GetFieldID(cls,name,sig);
+                if(env->ExceptionCheck()) {env->ExceptionClear();return nullptr;}
+                return f;
+            };
             // Public getters are stable across framework versions; private fields get renamed
             // (mChannelCount does not exist on Android 17).
-            getSampleRateMid=env->GetMethodID(cls,"getSampleRate","()I");
-            getChannelCountMid=env->GetMethodID(cls,"getChannelCount","()I");
-            getSourceMid=env->GetMethodID(cls,"getAudioSource","()I");
-            // Android 17 changed getFormat() to return an AudioFormat object; read the
-            // encoding from the private field when the old int getter is gone.
-            getFormatMid=env->GetMethodID(cls,"getFormat","()I");
-            if(!getFormatMid) {
-                env->ExceptionClear();
-                formatField=env->GetFieldID(cls,"mAudioFormat","I");
-            }
-            handle=env->GetFieldID(cls,"mNativeAudioRecordHandle","J");
+            getSampleRateMid=method("getSampleRate","()I");
+            getChannelCountMid=method("getChannelCount","()I");
+            getSourceMid=method("getAudioSource","()I");
+            // The int encoding getter is getAudioFormat(); getFormat() has returned an
+            // AudioFormat object since API 23. The private field is only a last resort.
+            getFormatMid=method("getAudioFormat","()I");
+            if(!getFormatMid) formatField=field("mAudioFormat","I");
+            handle=field("mNativeAudioRecordHandle","J");
             env->DeleteLocalRef(cls);
         } else {LOGE("FindClass AudioRecord failed");}
-        if(env->ExceptionCheck()) env->ExceptionClear();
         if(!handle||!getSampleRateMid||!getChannelCountMid||!(getFormatMid||formatField)||!getSourceMid) {
             LOGE("Unsupported AudioRecord API rate=%d ch=%d fmt=%d src=%d h=%d",!!getSampleRateMid,!!getChannelCountMid,!!(getFormatMid||formatField),!!getSourceMid,!!handle);
-            api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);return;
+            unload();return;
         }
         JNINativeMethod methods[]={
             {const_cast<char*>("native_read_in_byte_array"),const_cast<char*>("([BIIZ)I"),(void*)byteHook},
@@ -197,12 +311,16 @@ public:
             {const_cast<char*>("native_start"),const_cast<char*>("(II)I"),(void*)startHook},
             {const_cast<char*>("native_stop"),const_cast<char*>("()V"),(void*)stopHook},
             {const_cast<char*>("native_release"),const_cast<char*>("()V"),(void*)releaseHook},
+            {const_cast<char*>("native_finalize"),const_cast<char*>("()V"),(void*)finalizeHook},
         };
-        api->hookJniNativeMethods(env,"android/media/AudioRecord",methods,7);
+        constexpr int count=sizeof(methods)/sizeof(methods[0]);
+        api->hookJniNativeMethods(env,"android/media/AudioRecord",methods,count);
         readByte=(ArrayRead)methods[0].fnPtr;readShort=(ArrayRead)methods[1].fnPtr;readFloat=(ArrayRead)methods[2].fnPtr;
         readDirect=(DirectRead)methods[3].fnPtr;startOrig=(decltype(startOrig))methods[4].fnPtr;
         stopOrig=(decltype(stopOrig))methods[5].fnPtr;releaseOrig=(decltype(releaseOrig))methods[6].fnPtr;
-        LOGI("Hooks installed pid=%d byte=%d short=%d float=%d direct=%d",getpid(),!!readByte,!!readShort,!!readFloat,!!readDirect);
+        finalizeOrig=(decltype(finalizeOrig))methods[7].fnPtr;
+        LOGI("Hooks installed pid=%d byte=%d short=%d float=%d direct=%d start=%d stop=%d release=%d finalize=%d lazy_ort=%d",
+             getpid(),!!readByte,!!readShort,!!readFloat,!!readDirect,!!startOrig,!!stopOrig,!!releaseOrig,!!finalizeOrig,ortFd>=0);
     }
 };
 }

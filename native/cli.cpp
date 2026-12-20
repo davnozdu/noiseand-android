@@ -18,11 +18,13 @@ static std::vector<char> readFile(const char* path) {
 }
 int main(int argc,char** argv) {
     try {
-        if(argc<5) {fprintf(stderr,"Usage: noise-bench ort.so model.onnx input.f32 output.f32 [repeats] [rate channels]\n");return 2;}
+        if(argc<5) {fprintf(stderr,"Usage: noise-bench ort.so model.onnx input.f32 output.f32 [repeats] [rate channels [chunk]]\n"
+                                   "  chunk > 0: chunk*channels samples per call; chunk < 0: |chunk| samples (may split frames)\n");return 2;}
         void* lib=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);
         if(!lib) throw std::runtime_error(dlerror());
         noise::initRuntime(lib);
-        auto model=readFile(argv[2]),audio=readFile(argv[3]);
+        auto modelBytes=readFile(argv[2]),audio=readFile(argv[3]);
+        auto model=std::make_shared<noise::Model>(modelBytes.data(),modelBytes.size());
         if(audio.size()%sizeof(float)) throw std::runtime_error("Invalid float input");
         std::vector<float> input(audio.size()/4),out(input.size());
         memcpy(input.data(),audio.data(),audio.size());
@@ -32,17 +34,19 @@ int main(int argc,char** argv) {
         double cpu=0,wall=0;
         if(argc>6) {
             int rate=std::stoi(argv[6]),channels=argc>7?std::stoi(argv[7]):1;
-            noise::Stream stream(model.data(),model.size(),rate,channels);
+            noise::Stream stream(model,rate,channels);
             out=input;
             size_t pos=0,step=0;
+            int chunk=argc>8?std::stoi(argv[8]):0;
             while(pos<out.size()) {
-                // Deliberately non-frame-aligned sizes, aligned to channels.
-                size_t n=std::min(out.size()-pos,size_t(argc>8?std::stoi(argv[8]):1+(step++*137)%1001)*channels);
+                // Deliberately non-block-aligned sizes; negative chunks also split frames.
+                size_t want=chunk<0?size_t(-chunk):size_t(chunk>0?chunk:1+(step++*137)%1001)*channels;
+                size_t n=std::min(out.size()-pos,want);
                 stream.process(out.data()+pos,n,4);pos+=n;
             }
         } else {
             if(input.size()%640) throw std::runtime_error("Input must have full 640-sample blocks");
-            noise::Engine engine(model.data(),model.size());
+            noise::Engine engine(model);
             for(int i=0;i<10;i++) engine.process(input.data(),out.data());
             for(int r=0;r<repeats;r++) {
                 engine.reset();

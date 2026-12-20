@@ -2,6 +2,7 @@
 #include "third_party/onnxruntime_cxx_api.h"
 #include "third_party/kiss_fft.h"
 #include "engine.h"
+#include "resampler.h"
 #include <array>
 #include <vector>
 #include <cmath>
@@ -42,23 +43,16 @@ struct Tensor {
         value=Ort::Value::CreateTensor<float>(mem,data.data(),n,shape.data(),shape.size());
     }
 };
-struct Engine::Impl {
+struct Model::Impl {
     Ort::Env env{ORT_LOGGING_LEVEL_ERROR,"NoiseAnd"};
     Ort::SessionOptions options;
     Ort::Session session{nullptr};
-    Ort::MemoryInfo mem=Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault);
-    Ort::RunOptions run;
-    std::vector<Tensor> inputs,outputs;
-    std::vector<Ort::Value> inValues,outValues;
     std::vector<std::string> inputNames,outputNames;
     std::vector<const char*> inNames,outNames;
     std::array<float,320> window{};
-    std::array<float,160> tail{},overlap{};
-    std::array<float,32> erb{},erbInit{};
-    std::array<float,96> spec{},specInit{};
+    std::array<float,32> erbInit{};
+    std::array<float,96> specInit{};
     std::array<float,161*32> fb{};
-    kiss_fft_cfg forward=nullptr,inverse=nullptr;
-    std::array<kiss_fft_cpx,320> time{},freq{};
     std::string meta(const char* key) {
         Ort::AllocatorWithDefaultOptions a;
         auto s=session.GetModelMetadata().LookupCustomMetadataMapAllocated(key,a);
@@ -87,34 +81,56 @@ struct Engine::Impl {
             float s=std::sin(float(M_PI)*(i+0.5f)/320.0f);
             window[i]=std::sin(0.5f*float(M_PI)*s*s);
         }
+        Ort::AllocatorWithDefaultOptions allocator;
+        if(session.GetInputCount()!=12||session.GetOutputCount()!=10) throw std::runtime_error("Unexpected model IO");
+        for(size_t i=0;i<12;i++) inputNames.emplace_back(session.GetInputNameAllocated(i,allocator).get());
+        for(size_t i=0;i<10;i++) outputNames.emplace_back(session.GetOutputNameAllocated(i,allocator).get());
+        for(auto& n:inputNames) inNames.push_back(n.c_str());
+        for(auto& n:outputNames) outNames.push_back(n.c_str());
+    }
+};
+Model::Model(const void* m,size_t n):p(std::make_unique<Impl>(m,n)){}
+Model::~Model()=default;
+
+struct Engine::Impl {
+    std::shared_ptr<Model> owner;
+    Model::Impl& model;
+    Ort::MemoryInfo mem=Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault);
+    Ort::RunOptions run;
+    std::vector<Tensor> inputs,outputs;
+    std::vector<Ort::Value> inValues,outValues;
+    std::array<float,160> tail{},overlap{};
+    std::array<float,32> erb{};
+    std::array<float,96> spec{};
+    kiss_fft_cfg forward=nullptr,inverse=nullptr;
+    std::array<kiss_fft_cpx,320> time{},freq{};
+    static Model::Impl& checked(const std::shared_ptr<Model>& m) {
+        if(!m) throw std::invalid_argument("Null model");
+        return *m->p;
+    }
+    explicit Impl(std::shared_ptr<Model> m):owner(std::move(m)),model(checked(owner)) {
         std::vector<std::vector<int64_t>> shapes={
             {1,1,4,32},{1,2,4,96},{1,4,161,2},{1,1,2,32},{1,2,2,96},
             {1,1,256},{2,1,256},{2,1,256},{1,64,4,96},{1,2,161,2},
             {1,2,96,5,2},{1,4,161,2}};
-        Ort::AllocatorWithDefaultOptions allocator;
-        if(session.GetInputCount()!=12||session.GetOutputCount()!=10) throw std::runtime_error("Unexpected model IO");
-        for(size_t i=0;i<shapes.size();i++) {
-            inputNames.emplace_back(session.GetInputNameAllocated(i,allocator).get());
-            inputs.emplace_back(shapes[i],mem);
-        }
+        inputs.reserve(shapes.size());outputs.reserve(shapes.size()-2);
+        for(auto& s:shapes) inputs.emplace_back(s,mem);
         outputs.emplace_back(std::vector<int64_t>{1,4,161,2},mem);
         for(size_t i=3;i<shapes.size();i++) outputs.emplace_back(shapes[i],mem);
-        for(size_t i=0;i<outputs.size();i++) outputNames.emplace_back(session.GetOutputNameAllocated(i,allocator).get());
-        for(auto& n:inputNames) inNames.push_back(n.c_str());
-        for(auto& n:outputNames) outNames.push_back(n.c_str());
         for(auto& t:inputs) inValues.emplace_back(std::move(t.value));
         for(auto& t:outputs) outValues.emplace_back(std::move(t.value));
         forward=kiss_fft_alloc(320,0,nullptr,nullptr);
         inverse=kiss_fft_alloc(320,1,nullptr,nullptr);
-        if(!forward||!inverse) throw std::bad_alloc();
+        if(!forward||!inverse) {free(forward);free(inverse);throw std::bad_alloc();}
         reset();
     }
     ~Impl() {free(forward);free(inverse);}
     void reset() {
-        tail.fill(0);overlap.fill(0);erb=erbInit;spec=specInit;
+        tail.fill(0);overlap.fill(0);erb=model.erbInit;spec=model.specInit;
         for(size_t i=3;i<inputs.size();i++) std::fill(inputs[i].data.begin(),inputs[i].data.end(),0);
     }
     void process(const float* pcm,float* out) {
+        const auto& window=model.window;const auto& fb=model.fb;
         auto& ef=inputs[0].data;auto& sf=inputs[1].data;auto& sc=inputs[2].data;
         std::array<float,161> power{};
         for(int t=0;t<4;t++) {
@@ -139,7 +155,8 @@ struct Engine::Impl {
                 sf[4*96+t*96+f]=sc[(t*161+f)*2+1]*div;
             }
         }
-        session.Run(run,inNames.data(),inValues.data(),inValues.size(),outNames.data(),outValues.data(),outValues.size());
+        // Concurrent Run calls on one session are thread-safe; buffers are per Engine.
+        model.session.Run(run,model.inNames.data(),inValues.data(),inValues.size(),model.outNames.data(),outValues.data(),outValues.size());
         for(size_t i=3;i<inputs.size();i++) std::copy(outputs[i-2].data.begin(),outputs[i-2].data.end(),inputs[i].data.begin());
         auto& enhanced=outputs[0].data;
         for(int t=0;t<4;t++) {
@@ -155,54 +172,27 @@ struct Engine::Impl {
         }
     }
 };
-Engine::Engine(const void* m,size_t n):p(std::make_unique<Impl>(m,n)){}
+Engine::Engine(std::shared_ptr<Model> m):p(std::make_unique<Impl>(std::move(m))){}
 Engine::~Engine()=default;
 void Engine::process(const float* in,float* out){p->process(in,out);}
 void Engine::reset(){p->reset();}
 
-// Windowed-sinc polyphase resampler. Coefficients computed once, FIR histories
-// persist across arbitrary read boundaries; no heap allocation in process().
-struct Resampler {
-    static constexpr int taps=48,phases=256;
-    double ratio,pos=0;
-    int64_t index=-1;
-    std::array<float,taps> hist{};
-    std::array<float,taps*phases> coeff{};
-    Resampler(int from,int to):ratio(double(from)/to) {
-        double cutoff=std::min(1.0,double(to)/from)*0.90;
-        for(int p=0;p<phases;p++) {
-            double sum=0;
-            for(int k=0;k<taps;k++) {
-                double x=k-(taps-1)/2.0+double(p)/phases;
-                double sinc=std::abs(x)<1e-12?cutoff:std::sin(M_PI*cutoff*x)/(M_PI*x);
-                double w=0.42-0.5*std::cos(2*M_PI*k/(taps-1))+0.08*std::cos(4*M_PI*k/(taps-1));
-                coeff[p*taps+k]=float(sinc*w);sum+=sinc*w;
-            }
-            for(int k=0;k<taps;k++) coeff[p*taps+k]/=float(sum);
-        }
-    }
-    template<class Emit> void push(float sample,Emit emit) {
-        ++index;hist[index%taps]=sample;
-        while(pos<double(index+1)) {
-            int phase=std::clamp(int((pos-index)*phases),0,phases-1);
-            float v=0;
-            for(int k=0;k<taps;k++) v+=hist[(index-k+taps*2)%taps]*coeff[phase*taps+k];
-            emit(v);pos+=ratio;
-        }
-    }
-};
+static void checkLayout(int rate,int channels) {
+    if(rate<8000||rate>96000||channels<1||channels>8) throw std::runtime_error("Unsupported capture layout");
+}
 struct Stream::Impl {
     int sr,ch;
     Engine engine;
     Resampler down,up;
     std::array<float,640> in{},clean{};
     // Fixed 40ms queue delay, plus model and FIR delays. Max supported SR 96k.
-    std::array<float,16384> queue{};
+    std::array<float,streamQueueSize> queue{};
     size_t rd=0,wr=0,count=0,fill=0;
-    Impl(const void* m,size_t bytes,int rate,int channels):sr(rate),ch(channels),engine(m,bytes),down(rate,16000),up(16000,rate) {
-        if(rate<8000||rate>96000||channels<1||channels>8) throw std::runtime_error("Unsupported capture layout");
-        // A whole block remains queued so every call returns exactly its input length.
-        count=wr=size_t((int64_t(rate)*640+15999)/16000);
+    // Interleaved frame carried across calls when a read splits a frame.
+    int phase=0;float acc=0,y=0;
+    Impl(std::shared_ptr<Model> m,int rate,int channels)
+        :sr((checkLayout(rate,channels),rate)),ch(channels),engine(std::move(m)),down(rate,16000),up(16000,rate) {
+        count=wr=streamPrefill(rate);
     }
     void push(float v) {
         if(count==queue.size()) throw std::runtime_error("Capture queue overflow");
@@ -225,24 +215,26 @@ struct Stream::Impl {
         if(sr==16000) emit(x);else down.push(x,emit);
     }
     void process(void* data,size_t n,int format) {
-        if((format!=1&&format!=4&&format!=2)||n%ch) throw std::runtime_error("Unsupported PCM format/size");
-        for(size_t i=0;i<n;i+=ch) {
-            float x=0;
-            for(int c=0;c<ch;c++) {
-                if(format==1) x+=static_cast<int16_t*>(data)[i+c]/32768.0f;
-                else if(format==2) x+=(static_cast<uint8_t*>(data)[i+c]-128)/128.0f;
-                else x+=static_cast<float*>(data)[i+c];
+        if(format!=1&&format!=4&&format!=2) throw std::runtime_error("Unsupported PCM format");
+        for(size_t i=0;i<n;i++) {
+            // The output of a frame never depends on that frame's input (the queue holds
+            // a whole block), so it can be popped before the frame is complete.
+            if(phase==0) {y=std::clamp(pop(),-1.0f,0.999969f);acc=0;}
+            if(format==1) {
+                auto* s=static_cast<int16_t*>(data)+i;
+                acc+=*s/32768.0f;*s=int16_t(std::lrint(y*32768));
+            } else if(format==2) {
+                auto* s=static_cast<uint8_t*>(data)+i;
+                acc+=(*s-128)/128.0f;*s=uint8_t(std::clamp(int(std::lrint(y*128+128)),0,255));
+            } else {
+                auto* s=static_cast<float*>(data)+i;
+                acc+=*s;*s=y;
             }
-            mono(x/ch);float y=std::clamp(pop(),-1.0f,0.999969f);
-            for(int c=0;c<ch;c++) {
-                if(format==1) static_cast<int16_t*>(data)[i+c]=int16_t(std::lrint(y*32768));
-                else if(format==2) static_cast<uint8_t*>(data)[i+c]=uint8_t(std::clamp(int(std::lrint(y*128+128)),0,255));
-                else static_cast<float*>(data)[i+c]=y;
-            }
+            if(++phase==ch) {phase=0;mono(acc/ch);}
         }
     }
 };
-Stream::Stream(const void* m,size_t n,int sr,int ch):p(std::make_unique<Impl>(m,n,sr,ch)){}
+Stream::Stream(std::shared_ptr<Model> m,int sr,int ch):p(std::make_unique<Impl>(std::move(m),sr,ch)){}
 Stream::~Stream()=default;
 void Stream::process(void* data,size_t n,int f){p->process(data,n,f);}
 int Stream::rate()const{return p->sr;}

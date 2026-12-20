@@ -42,13 +42,18 @@ for rate in (8000,16000,44100,48000,96000):
     for channels in (1,2):
         path=art/f'test-{rate}-{channels}.f32';np.repeat(signal,channels).tofile(path)
         outputs=[]
-        for size in ('137','640'):
+        # Negative size: raw sample count per call, splitting interleaved frames for stereo.
+        for size in ('137','640','-411'):
             out=art/f'test-{rate}-{channels}-{size}.f32'
             subprocess.run([exe,lib,str(root/'models/fast_int8.onnx'),str(path),str(out),'1',str(rate),str(channels),size],check=True)
             outputs.append(np.fromfile(out,np.float32))
         assert outputs[0].size==n*channels and np.isfinite(outputs[0]).all()
-        np.testing.assert_array_equal(outputs[0],outputs[1])
+        for other in outputs[1:]:np.testing.assert_array_equal(outputs[0],other)
         if channels==2:np.testing.assert_array_equal(outputs[0][::2],outputs[0][1::2])
-report['streaming']='10 rate/channel configurations; exact chunk boundary invariance'
+report['streaming']='10 rate/channel configurations; exact chunk boundary invariance, including split frames'
+drift=root/'build/host/noise-resampler-test'
+if drift.exists():
+    subprocess.run([str(drift),'6'],check=True)
+    report['long_capture']='queue balanced for 6 h at 8-96 kHz'
 (art/'native-checks.json').write_text(json.dumps(report,indent=2)+'\n')
 print(json.dumps(report,indent=2))
