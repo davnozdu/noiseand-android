@@ -1,5 +1,10 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
+if [ -f /data/adb/noise-call/global.enabled ] && [ -f /data/adb/noise-call/profile.bin ]; then
+    printf 1 > "$MODDIR/models/global.mode"
+else
+    printf 0 > "$MODDIR/models/global.mode"
+fi
 # Zygisk loads files before app specialization; no SELinux rules are relaxed.
 chcon -R u:object_r:system_file:s0 "$MODDIR/lib" "$MODDIR/models" 2>/dev/null
 chmod 755 "$MODDIR/lib" "$MODDIR/models"

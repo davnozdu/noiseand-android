@@ -1,6 +1,7 @@
 #include <sys/types.h>
 #include "third_party/zygisk.hpp"
 #include "engine.h"
+#include "match.h"
 #include <android/dlext.h>
 #include <android/log.h>
 #include <dlfcn.h>
@@ -25,6 +26,39 @@ namespace {
 // loaded, and the session only built, the first time this process starts a capture.
 const void* modelData=nullptr;
 size_t modelSize=0;
+int matcher=-1;
+const void* speakerData=nullptr;
+size_t speakerSize=0;
+const char* globalMode=nullptr;
+void setupPersonal(zygisk::Api* api,int dir) {
+    int control=openat(dir,"models/global.mode",O_RDONLY|O_CLOEXEC);
+    if(control<0) return;
+    struct stat st{};
+    bool valid=!fstat(control,&st) && st.st_size>=1;
+    auto mode=valid?mmap(nullptr,1,PROT_READ,MAP_SHARED,control,0):MAP_FAILED;
+    close(control);
+    if(mode==MAP_FAILED) return;
+    int fd=openat(dir,"call/speaker.onnx",O_RDONLY|O_CLOEXEC);
+    if(fd>=0) {
+        if(!fstat(fd,&st) && st.st_size>100000) {
+            void* ptr=mmap(nullptr,st.st_size,PROT_READ,MAP_PRIVATE,fd,0);
+            if(ptr!=MAP_FAILED) {
+                int sock=api->connectCompanion();
+                if(sock>=0 && api->exemptFd(sock)) {
+                    matcher=sock;
+                    speakerData=ptr;
+                    speakerSize=st.st_size;
+                    globalMode=static_cast<const char*>(mode);
+                } else {
+                    if(sock>=0) close(sock);
+                    munmap(ptr,st.st_size);
+                }
+            }
+        }
+        close(fd);
+    }
+    if(!globalMode) munmap(mode,1);
+}
 int ortFd=-1;          // module's libonnxruntime.so, kept open for the deferred dlopen
 void* ortLib=nullptr;  // set when ORT had to be loaded eagerly
 jfieldID handle=nullptr,formatField=nullptr;
@@ -127,7 +161,12 @@ std::shared_ptr<State> stateFor(JNIEnv* env,jobject obj,bool waitForModel=false)
         state->failed=true;LOGI("Bypass unsupported source=%d rate=%d channels=%d format=%d",source,rate,ch,fmt);
     } else try {
         state->stream=std::make_unique<noise::Stream>(model,rate,ch);
+        if(matcher>=0) {
+            try {state->stream->setGate(std::make_shared<noise::VoiceGate>(matcher,globalMode,speakerData,speakerSize));}
+            catch(...) {LOGE("Voice matching unavailable");}
+        }
         state->scratch.reserve(size_t(rate)*ch/5);
+        LOGI("Voice gate source=%d connected=%d enabled=%d",source,matcher>=0,globalMode && __atomic_load_n(globalMode,__ATOMIC_RELAXED)=='1');
         LOGI("Capture ready pid=%d rate=%d channels=%d format=%d",getpid(),rate,ch,fmt);
     } catch(const std::exception& e){state->failed=true;LOGE("Engine bypass: %s",e.what());}
     std::lock_guard<std::mutex> guard(statesMutex);
@@ -222,6 +261,9 @@ void finalizeHook(JNIEnv* e,jobject o){forget(e,o);if(finalizeOrig)finalizeOrig(
 class NoiseModule:public zygisk::ModuleBase {
     zygisk::Api* api=nullptr;JNIEnv* env=nullptr;
     void unload() {
+        if(matcher>=0) close(matcher);
+        if(globalMode) munmap(const_cast<char*>(globalMode),1);
+        if(speakerData) munmap(const_cast<void*>(speakerData),speakerSize);
         if(modelData) {munmap(const_cast<void*>(modelData),modelSize);modelData=nullptr;modelSize=0;}
         if(ortFd>=0) {close(ortFd);ortFd=-1;}
         if(ortLib) {dlclose(ortLib);ortLib=nullptr;}
@@ -243,6 +285,7 @@ public:
         int libErr=errno;
         int fd=openat(dir,"models/active.onnx",O_RDONLY|O_CLOEXEC);
         int modelErr=errno;
+        if(args->uid<20000 && libfd>=0 && fd>=0) setupPersonal(api,dir);
         close(dir);
         if(libfd<0||fd<0) {
             LOGE("Cannot open runtime/model errno=%d",libfd<0?libErr:modelErr);
@@ -325,3 +368,4 @@ public:
 };
 }
 REGISTER_ZYGISK_MODULE(NoiseModule)
+REGISTER_ZYGISK_COMPANION(noise::acceptMatcher)

@@ -33,12 +33,14 @@ private:
 // Stateful sample-rate conversion + fixed delay adapter for arbitrary read sizes,
 // including sizes that split an interleaved frame. Mono speech is duplicated to all
 // output channels. Unsupported layouts/formats throw; callers keep the original audio.
+struct VoiceGate;
 class Stream {
 public:
     Stream(std::shared_ptr<Model> model, int rate, int channels);
     ~Stream();
     // androidFormat: 1 = int16, 2 = uint8, 4 = float (interleaved samples, not bytes).
     void process(void* pcm, size_t samples, int androidFormat);
+    void setGate(std::shared_ptr<VoiceGate> gate);
     int rate() const;
     int channels() const;
 private:

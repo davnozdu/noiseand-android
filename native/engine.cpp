@@ -2,6 +2,7 @@
 #include "third_party/onnxruntime_cxx_api.h"
 #include "third_party/kiss_fft.h"
 #include "engine.h"
+#include "match.h"
 #include "resampler.h"
 #include <array>
 #include <vector>
@@ -181,6 +182,7 @@ static void checkLayout(int rate,int channels) {
     if(rate<8000||rate>96000||channels<1||channels>8) throw std::runtime_error("Unsupported capture layout");
 }
 struct Stream::Impl {
+    std::shared_ptr<VoiceGate> gate;
     int sr,ch;
     Engine engine;
     Resampler down,up;
@@ -207,6 +209,9 @@ struct Stream::Impl {
             in[fill++]=v;
             if(fill==640) {
                 engine.process(in.data(),clean.data());fill=0;
+#ifdef __ANDROID__
+                if(gate) gate->process(clean.data());
+#endif
                 for(float a:clean) {
                     if(sr==16000) push(a);else up.push(a,[&](float b){push(b);});
                 }
@@ -236,6 +241,7 @@ struct Stream::Impl {
 };
 Stream::Stream(std::shared_ptr<Model> m,int sr,int ch):p(std::make_unique<Impl>(std::move(m),sr,ch)){}
 Stream::~Stream()=default;
+void Stream::setGate(std::shared_ptr<VoiceGate> gate){p->gate=std::move(gate);}
 void Stream::process(void* data,size_t n,int f){p->process(data,n,f);}
 int Stream::rate()const{return p->sr;}
 int Stream::channels()const{return p->ch;}

@@ -2,6 +2,7 @@
 #include "third_party/onnxruntime_cxx_api.h"
 #include "third_party/kiss_fft.h"
 #include <jni.h>
+#include "match.h"
 #include <array>
 #include <cmath>
 #include <numeric>
@@ -30,13 +31,14 @@ struct Speaker {
     std::array<float,400> win{};
     std::array<int,256> left{};
     std::array<float,256> weight{};
-    Speaker() {
+    Speaker(const void* weights=nullptr,size_t bytes=0) {
         if (!fft) throw std::bad_alloc();
         Ort::SessionOptions opts;
         opts.SetIntraOpNumThreads(1);
         opts.SetInterOpNumThreads(1);
         opts.AddConfigEntry("session.intra_op.allow_spinning","0");
-        session=Ort::Session(env,"/data/adb/noise-call/speaker.onnx",opts);
+        if(weights) session=Ort::Session(env,weights,bytes,opts);
+        else session=Ort::Session(env,"/data/adb/noise-call/speaker.onnx",opts);
         for(int i=0;i<400;i++) win[i]=std::pow(.5-.5*std::cos(2*M_PI*i/399),.85);
         auto mel=[](double f){return std::log1p(f/700.);};
         for(int k=0;k<256;k++) {
@@ -84,6 +86,12 @@ struct Speaker {
 };
 }
 
+noise::VoiceVector noise::identify(const void* weights,size_t size,const short* pcm,int count) {
+    static Speaker model(weights,size);
+    return model.extract(pcm,count);
+}
+
+#ifndef NOISE_APP
 // CallProbe initializes the shared ORT API in filter() before the first extraction.
 extern "C" JNIEXPORT jfloatArray JNICALL Java_CallProbe_embedding(JNIEnv* env,jclass,jshortArray pcm) {
     try {
@@ -101,3 +109,4 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_CallProbe_embedding(JNIEnv* env,jc
         return nullptr;
     }
 }
+#endif

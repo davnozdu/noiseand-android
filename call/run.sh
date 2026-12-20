@@ -3,6 +3,22 @@ set -eu
 umask 077
 cd /data/adb/noise-call
 export CLASSPATH=$PWD/classes.dex
+mode=/data/adb/modules/noiseand/models/global.mode
+write_mode() {
+    printf %s "$1" | dd of="$mode" bs=1 count=1 conv=notrunc 2>/dev/null
+}
+case "${1:-}" in
+    global_on)
+        test "$(wc -c <profile.bin)" -eq 2048
+        touch global.enabled
+        write_mode 1
+        exit 0 ;;
+    global_off|forget)
+        rm -f global.enabled
+        write_mode 0
+        if [ "$1" = global_off ]; then exit 0; fi ;;
+esac
+if [ -f global.enabled ]; then echo global=on; else echo global=off; fi
 case "${1:-status}" in
     status|selftest|silent|uplink|offline|reset|bridge|personal|record|files|forget) ;;
     import|checkfile) case "${2:-}" in ""|*[!A-Za-z0-9_-]*) exit 2;; esac ;;

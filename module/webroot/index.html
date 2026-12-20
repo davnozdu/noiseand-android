@@ -13,9 +13,13 @@ select{max-width:100%;border:1px solid #5b717c;background:#131d22}button:disable
 .primary{color:#102721;background:#83deca;font-weight:600}#del{background:none;color:#f6aba6}#msg{position:sticky;top:0;background:#10171b;padding:12px 0;color:#9ce7d7;font-weight:500;overflow-wrap:anywhere}
 </style></head>
 <body>
-<header>NoiseAnd <small>0.3.0</small></header>
+<header>NoiseAnd <small>0.4.0</small></header>
 <h1>Профиль голоса</h1>
 <div id="msg" role="status">Проверяем профиль…</div>
+<section><h2>Распознавание в приложениях</h2>
+<p>Один переключатель для голосового ввода, мессенджеров и других приложений с AudioRecord. Непохожие голоса становятся тише. Обычное шумоподавление работает и без профиля.</p>
+<button id="global" role="switch" aria-checked="false">Проверяем…</button>
+<p>После установки обновления нужна одна перезагрузка. Затем режим можно менять сразу.</p></section>
 <section><h2>Записать голос</h2>
 <p>Говорите 16 секунд в тихой комнате. Запись обрабатывается в памяти. На телефоне останется только числовой профиль.</p>
 <button class="primary" id="record">Записать 16 секунд</button></section>
@@ -28,6 +32,6 @@ select{max-width:100%;border:1px solid #5b717c;background:#131d22}button:disable
 <p>Только CPH2745. Во время обычного звонка отключите перевод Oplus. Говорите сразу после запуска. Возможны эхо и пропуски. Тест завершится примерно через 12 секунд.</p>
 <button id="personal">Проверить с профилем</button>
 <button id="bridge">Проверить без профиля</button>
-<p>Профиль приглушает непохожие голоса. Он не разделяет одновременную речь и не меняет звук мессенджеров.</p></section>
+<p>Сотовый тест запускается отдельно. Профиль не разделяет голоса, звучащие одновременно.</p></section>
 <button id="del">Удалить профиль</button>
 <script src="app.js"></script></body></html>

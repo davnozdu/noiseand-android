@@ -1,8 +1,8 @@
 'use strict';
 const el=id=>document.getElementById(id);
-let profile=false, sequence=0;
+let profile=false, enabled=false, sequence=0;
 function run(action) {
-  if(!/^(status|files|forget|record|personal|bridge|import [A-Za-z0-9_-]+)$/.test(action))
+  if(!/^(global_on|global_off|status|files|forget|record|personal|bridge|import [A-Za-z0-9_-]+)$/.test(action))
     throw Error('Недопустимая команда');
   return new Promise((resolve,reject)=>{
     const cb='noiseCallback'+(++sequence);
@@ -23,6 +23,10 @@ function run(action) {
 function controls(busy) {
   document.querySelectorAll('button,select').forEach(e=>e.disabled=busy);
   el('use').disabled=busy||!el('files').value;
+  el('global').disabled=busy||!profile;
+  el('global').setAttribute('aria-checked',String(enabled));
+  el('global').textContent=enabled?'Включено · отключить':'Выключено · включить';
+  el('global').className=enabled?'primary':'';
   el('del').disabled=el('personal').disabled=busy||!profile;
 }
 async function act(action) {
@@ -30,6 +34,7 @@ async function act(action) {
   try {
     if(action==='files') {
       const out=await run('files');
+      enabled=out.includes('global=on');
       profile=out.includes('profile=true');
       const list=el('files');
       list.replaceChildren();
@@ -43,10 +48,17 @@ async function act(action) {
       el('msg').textContent=profile?'Профиль сохранён на телефоне':'Профиль ещё не создан';
       return;
     }
+    if(action==='global_on'||action==='global_off') {
+      await run(action);
+      enabled=action==='global_on';
+      el('msg').textContent=enabled?'Распознавание включено':'Только шумоподавление';
+      return;
+    }
     const test=action==='personal'||action==='bridge';
     if(!test && profile && !confirm(action==='forget'?'Удалить профиль?':'Заменить текущий профиль?')) return;
     el('msg').textContent=test?'Идёт проверка. Говорите обычным голосом.':action==='record'?'Говорите сейчас. Запись займёт 16 секунд.':'Обработка…';
     await run(action);
+    if(action==='forget') enabled=false;
     if(!test) profile=action!=='forget';
     el('msg').textContent=test?'Тест завершён. Уточните у собеседника, как звучал голос.':
       profile?'Профиль сохранён на телефоне':'Профиль удалён';
@@ -54,6 +66,7 @@ async function act(action) {
   finally {controls(false);}
 }
 for(const id of ['record','personal','bridge']) el(id).onclick=()=>act(id);
+el('global').onclick=()=>act(enabled?'global_off':'global_on');
 el('refresh').onclick=()=>act('files');
 el('use').onclick=()=>act('import '+el('files').value);
 el('del').onclick=()=>act('forget');

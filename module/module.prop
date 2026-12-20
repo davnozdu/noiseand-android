@@ -1,6 +1,6 @@
 id=noiseand
 name=NoiseAnd · Native microphone denoiser (experimental)
-version=0.3.0
-versionCode=4
+version=0.4.0
+versionCode=5
 author=davnozdu
-description=Native AudioRecord noise suppression. KernelSU WebUI for local speaker enrollment and manual CPH2745 cellular call tests. ARM64, Zygisk.
+description=Native AudioRecord noise suppression with optional global speaker matching. KernelSU WebUI for local speaker enrollment and manual CPH2745 cellular call tests. ARM64, Zygisk.
