@@ -1,5 +1,5 @@
 #!/system/bin/sh
-ui_print "NoiseAnd 0.1.0-alpha: ARM64 Java AudioRecord processing"
+ui_print "NoiseAnd 0.2.0: ARM64 Java AudioRecord processing"
 ui_print "Requires Zygisk. MediaRecorder, native AAudio and cellular calls are not covered."
 if [ "$ARCH" != "arm64" ]; then
     abort "Only arm64 is supported."

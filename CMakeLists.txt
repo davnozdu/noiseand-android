@@ -15,3 +15,28 @@ if(ANDROID)
     target_link_options(noise-zygisk PRIVATE -Wl,-z,max-page-size=16384)
     set_target_properties(noise-zygisk PROPERTIES OUTPUT_NAME arm64-v8a PREFIX "")
 endif()
+if(ANDROID AND NOISE_AIDL_DIR)
+    file(GLOB_RECURSE AIDL_SOURCES CONFIGURE_DEPENDS "${NOISE_AIDL_DIR}/src/*.cpp")
+    add_library(noiseand-aidl SHARED native/aidl_effect.cpp ${AIDL_SOURCES}
+        native/third_party/libfmq/src/EventFlag.cpp
+        native/third_party/libfmq/src/FmqInternal.cpp
+        native/third_party/libfmq/src/ErasedMessageQueue.cpp)
+    set_target_properties(noiseand-aidl PROPERTIES CXX_STANDARD 20 OUTPUT_NAME noiseandaidl)
+    target_include_directories(noiseand-aidl PRIVATE "${NOISE_AIDL_DIR}/include"
+        "${NOISE_BINDER_DIR}/include_cpp" "${NOISE_BINDER_DIR}/include_ndk"
+        native/third_party/libfmq/include native/third_party/libfmq/base native/third_party/shim)
+    target_compile_options(noiseand-aidl PRIVATE -O2 -fvisibility=hidden -fvisibility-inlines-hidden)
+    # libandroid.so is not reachable from the vendor audio HAL namespace; keep the
+    # effect library limited to libraries that namespace exposes.
+    target_link_libraries(noiseand-aidl PRIVATE noise-core binder_ndk log)
+    target_link_options(noiseand-aidl PRIVATE -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384)
+    add_executable(noise-aidl-test native/aidl_test.cpp
+        native/third_party/libfmq/src/EventFlag.cpp
+        native/third_party/libfmq/src/FmqInternal.cpp
+        native/third_party/libfmq/src/ErasedMessageQueue.cpp)
+    set_target_properties(noise-aidl-test PROPERTIES CXX_STANDARD 20)
+    target_include_directories(noise-aidl-test PRIVATE "${NOISE_AIDL_DIR}/include"
+        "${NOISE_BINDER_DIR}/include_cpp" "${NOISE_BINDER_DIR}/include_ndk" native
+        native/third_party/libfmq/include native/third_party/libfmq/base native/third_party/shim)
+    target_link_libraries(noise-aidl-test PRIVATE binder_ndk log android dl)
+endif()

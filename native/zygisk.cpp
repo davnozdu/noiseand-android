@@ -20,7 +20,12 @@
 namespace {
 const void* model=nullptr;
 size_t modelSize=0;
-jfieldID sampleRate=nullptr,channelCount=nullptr,audioFormat=nullptr,recordSource=nullptr,handle=nullptr;
+jfieldID handle=nullptr,formatField=nullptr;
+jmethodID getSampleRateMid=nullptr,getChannelCountMid=nullptr,getFormatMid=nullptr,getSourceMid=nullptr;
+static int intFieldOrGetter(JNIEnv* env,jobject obj,jfieldID field,jmethodID getter) {
+    if(getter) return env->CallIntMethod(obj,getter);
+    return field?env->GetIntField(obj,field):0;
+}
 struct State {
     std::mutex mutex;
     std::unique_ptr<noise::Stream> stream;
@@ -47,9 +52,9 @@ std::shared_ptr<State> stateFor(JNIEnv* env,jobject obj) {
     auto it=states.find(id);if(it!=states.end()) return it->second;
     if(states.size()>=8) return {};
     auto state=std::make_shared<State>();
-    int rate=env->GetIntField(obj,sampleRate),ch=env->GetIntField(obj,channelCount);
-    int fmt=env->GetIntField(obj,audioFormat);
-    int source=env->GetIntField(obj,recordSource);
+    int rate=intFieldOrGetter(env,obj,nullptr,getSampleRateMid),ch=intFieldOrGetter(env,obj,nullptr,getChannelCountMid);
+    int fmt=intFieldOrGetter(env,obj,formatField,getFormatMid);
+    int source=intFieldOrGetter(env,obj,nullptr,getSourceMid);
     bool mic=source==0||source==1||source==5||source==6||source==7||source==9||source==10;
     if(!mic||(fmt!=2&&fmt!=3&&fmt!=4)||rate<8000||rate>96000||ch<1||ch>8) {
         state->failed=true;LOGI("Bypass unsupported rate=%d channels=%d format=%d",rate,ch,fmt);
@@ -99,7 +104,7 @@ template<int Unit> jint arrayHook(ArrayRead orig,JNIEnv* env,jobject obj,jarray 
     if constexpr(Unit==2) env->GetShortArrayRegion(static_cast<jshortArray>(data),off,n,static_cast<jshort*>(pcm));
     if constexpr(Unit==4) env->GetFloatArrayRegion(static_cast<jfloatArray>(data),off,n,static_cast<jfloat*>(pcm));
     if(env->ExceptionCheck()) return n;
-    int fmt=env->GetIntField(obj,audioFormat);
+    int fmt=intFieldOrGetter(env,obj,formatField,getFormatMid);
     if(run(*state,pcm,bytes,fmt)) {
         if constexpr(Unit==1) env->SetByteArrayRegion(static_cast<jbyteArray>(data),off,n,static_cast<jbyte*>(pcm));
         if constexpr(Unit==2) env->SetShortArrayRegion(static_cast<jshortArray>(data),off,n,static_cast<jshort*>(pcm));
@@ -119,7 +124,7 @@ jint directHook(JNIEnv* e,jobject o,jobject data,jint len,jboolean b) {
     if(state->failed) return n;
     try {state->scratch.resize((size_t(n)+3)/4);}catch(...){state->failed=true;return n;}
     memcpy(state->scratch.data(),address,n);
-    if(run(*state,state->scratch.data(),n,e->GetIntField(o,audioFormat))) memcpy(address,state->scratch.data(),n);
+    if(run(*state,state->scratch.data(),n,intFieldOrGetter(e,o,formatField,getFormatMid))) memcpy(address,state->scratch.data(),n);
     return n;
 }
 jint startHook(JNIEnv* e,jobject o,jint a,jint b) {
@@ -135,7 +140,10 @@ public:
     void onLoad(zygisk::Api* a,JNIEnv* e)override{api=a;env=e;}
     void preServerSpecialize(zygisk::ServerSpecializeArgs*)override{api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);}
     void preAppSpecialize(zygisk::AppSpecializeArgs* args)override {
-        if(args->uid<10000 || (api->getFlags()&zygisk::PROCESS_ON_DENYLIST)) {
+        // PROCESS_ON_DENYLIST here means KernelSU hides module mounts from this uid
+        // (kernel_umount is on by default for every app). It says nothing about Zygisk
+        // injection, and this module never relies on mounts, so it is not a reason to skip.
+        if(args->uid<10000) {
             api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);return;
         }
         int dir=api->getModuleDir();
@@ -161,15 +169,24 @@ public:
         }
         jclass cls=env->FindClass("android/media/AudioRecord");
         if(cls) {
-            sampleRate=env->GetFieldID(cls,"mSampleRate","I");
-            channelCount=env->GetFieldID(cls,"mChannelCount","I");
-            audioFormat=env->GetFieldID(cls,"mAudioFormat","I");
-            recordSource=env->GetFieldID(cls,"mRecordSource","I");
+            // Public getters are stable across framework versions; private fields get renamed
+            // (mChannelCount does not exist on Android 17).
+            getSampleRateMid=env->GetMethodID(cls,"getSampleRate","()I");
+            getChannelCountMid=env->GetMethodID(cls,"getChannelCount","()I");
+            getSourceMid=env->GetMethodID(cls,"getAudioSource","()I");
+            // Android 17 changed getFormat() to return an AudioFormat object; read the
+            // encoding from the private field when the old int getter is gone.
+            getFormatMid=env->GetMethodID(cls,"getFormat","()I");
+            if(!getFormatMid) {
+                env->ExceptionClear();
+                formatField=env->GetFieldID(cls,"mAudioFormat","I");
+            }
             handle=env->GetFieldID(cls,"mNativeAudioRecordHandle","J");
             env->DeleteLocalRef(cls);
-        }
-        if(env->ExceptionCheck()||!sampleRate||!channelCount||!audioFormat||!recordSource||!handle) {
-            env->ExceptionClear();LOGE("Unsupported AudioRecord fields");
+        } else {LOGE("FindClass AudioRecord failed");}
+        if(env->ExceptionCheck()) env->ExceptionClear();
+        if(!handle||!getSampleRateMid||!getChannelCountMid||!(getFormatMid||formatField)||!getSourceMid) {
+            LOGE("Unsupported AudioRecord API rate=%d ch=%d fmt=%d src=%d h=%d",!!getSampleRateMid,!!getChannelCountMid,!!(getFormatMid||formatField),!!getSourceMid,!!handle);
             api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);return;
         }
         JNINativeMethod methods[]={

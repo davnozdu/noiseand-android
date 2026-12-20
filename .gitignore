@@ -4,6 +4,7 @@
 /module/lib/
 /module/models/
 /module/zygisk/
+/module/payload/
 *.keystore
 *.jks
 *.f32

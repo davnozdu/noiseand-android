@@ -2,16 +2,17 @@
 
 Экспериментальное нативное шумоподавление микрофона Android на основе [fast-dpdfnet](https://github.com/suyash-singh101/fast-dpdfnet) и [Ceva DPDFNet](https://huggingface.co/Ceva-IP/DPDFNet).
 
-**Статус: разработка.** C++-движок собран и проверен на физическом ARM64-телефоне. Zygisk-прототип и диагностический APK собраны; внедрение в приложения ещё не активировано и не проверено. AIDL-интеграция аудиосервиса находится в работе. Это пока не готовый универсальный фильтр для всех приложений и сотовых звонков.
+**Статус: рабочий Zygisk-модуль (0.2.0).** Эффект встроен в `AudioRecord.read` через Zygisk и проверен на физическом ARM64-телефоне (Android 17, Qualcomm SM8850): встроенный микрофон обрабатывается в реальном времени, звук не пропадает, `bypass=0`. Диагностический APK проходит все четыре режима чтения (16 кГц short, 48 кГц byte, 44,1 кГц float, VOICE_COMMUNICATION). Это не универсальный фильтр: `MediaRecorder`, native AAudio/OpenSL ES и сотовый uplink не охвачены.
 
-## Что уже работает
+## Что работает
 
 - C++17: анализ/синтез STFT через KissFFT, нормализация признаков, рекуррентные состояния и ONNX Runtime C++.
 - Обработка по 40 мс, 16 кГц, один CPU-поток; ожидание потоков ORT с вращением CPU отключено.
-- INT8-веса около 2,8 МиБ; FP32-вариант для сравнения.
+- Модель `fast_fp32.onnx` (~8,3 МиБ) выбрана как рабочая: в замерах реального времени она дешевле INT8 (12,57% против 16,83% одного ядра при блоках по 40 мс) и без потерь квантования. INT8 (~2,8 МиБ) остаётся для сравнения и для устройств с малым объёмом памяти — кладётся в модуль как `models/active.onnx`.
 - Сохранение числа сэмплов при произвольных размерах чтения; преобразование частоты 8–96 кГц. Многоканальный вход сводится в моно, очищенная речь дублируется по каналам.
 - Никакого фонового захвата, сети или сохранения микрофонных записей в движке.
-- Zygisk-прототип перехватывает четыре JNI-метода Java `AudioRecord.read`: byte[], short[], float[] и DirectByteBuffer. При ошибке обработки исходный буфер сохраняется.
+- Zygisk-модуль перехватывает четыре JNI-метода Java `AudioRecord.read`: byte[], short[], float[] и DirectByteBuffer. При ошибке обработки исходный буфер сохраняется.
+- Параметры записи читаются через публичные геттеры `AudioRecord` (`getSampleRate`, `getChannelCount`, `getAudioSource`, `getFormat`), а не через приватные поля: на Android 17 поле `mChannelCount` удалено, а `getFormat()` теперь возвращает объект `AudioFormat`. Кодировка берётся из `mAudioFormat`.
 - Проверка экспорта против оригинальной модели; проверка C++ против Python; точное совпадение при разбиении потока разными блоками для 10 комбинаций частоты/каналов.
 
 ## Замеры на телефоне
@@ -25,17 +26,23 @@ Android 17, Qualcomm SM8850, ARM64. ONNX Runtime Android **1.22.0**. Синте�
 | Реальное время, p95 вычислений на блок | 9,53 мс | 9,36 мс |
 | Реальное время, максимальный блок | 13,66 мс | 38,44 мс |
 
-Это короткие отдельные измерения, а не строгий сравнительный энергетический эксперимент. **Расход батареи в %/час ещё не измерялся.** Числа не включают полный системный путь будущего эффекта. Дополнительная задержка буферизации — 40 мс, к ней добавляются задержки модели, преобразования частоты и Android.
+Это короткие отдельные измерения, а не строгий сравнительный энергетический эксперимент. **Расход батареи в %/час ещё не измерялся.** Движок работает только пока приложение читает микрофон; в покое CPU не потребляет. Дополнительная задержка буферизации — 40 мс, к ней добавляются задержки модели, преобразования частоты и Android. Первый блок после `startRecording` создаёт сессию ORT (единицы сотен миллисекунд, один раз на запись).
 
 Экспорт FP32: максимальная ошибка относительно исходной модели на проверенном фрагменте `2.38e-7`. C++/Python: около 114 дБ SNR для FP32 и 64 дБ для INT8. Это показатели численного совпадения, а не качества подавления шума.
 
-## Ограничения текущего прототипа
+## Ограничения
 
-Zygisk-путь охватывает Java AudioRecord. `MediaRecorder`, прямой native AAudio/OpenSL ES, MMAP и сотовый uplink этим способом не охвачены. Приложения из denylist пропускаются. Системные UID и system_server не модифицируются. Реальная работа в сторонних приложениях пока не проверена.
+Zygisk-путь охватывает Java `AudioRecord`. `MediaRecorder`, прямой native AAudio/OpenSL ES, MMAP и сотовый uplink этим способом не охвачены. Приложения с UID < 10000 (системные и system_server) пропускаются.
 
-Гарнитура должна предоставлять Android входной микрофон; для Bluetooth нужен маршрут SCO/HFP либо LE Audio. A2DP сам по себе микрофон не предоставляет. Подтверждена только запись со встроенного микрофона диагностическим приложением без включённого модуля; обработка гарнитуры пока не проверена.
+KernelSU Next с включённым `kernel_umount` (по умолчанию) отдаёт Zygisk флаг `PROCESS_ON_DENYLIST` почти для всех приложений. Это про скрытие монтирований модуля, а не про инъекцию, и модуль этот флаг намеренно игнорирует — иначе он отключался бы везде.
+
+Гарнитура должна предоставлять Android входной микрофон; для Bluetooth нужен маршрут SCO/HFP либо LE Audio. A2DP сам по себе микрофон не предоставляет. Проводная и Bluetooth-гарнитура идут через те же вызовы `AudioRecord.read`, что и встроенный микрофон, поэтому для них включён тот же путь; отдельно на живой гарнитуре ещё не проверялось — в диагностическом приложении есть кнопка «Проверить микрофон гарнитуры».
 
 ONNX Runtime 1.23.2 на этом устройстве падал с SIGILL: путь SME выбирал инструкции SME2. Использована проверенная сборка 1.22.0; никаких исправлений прошивки или отключения SELinux для этого не требуется.
+
+## Почему не AIDL-эффект
+
+В параллель делалась замена системного NS-эффекта: библиотека с uuid `1d97bb0b-9e2f-4403-9ae3-58c2554306f8` (слот `libqcomvoiceprocessing.so` в `/vendor/lib64/soundfx`) подменялась bind-mount'ом через staging-каталог в `/data`, с пробросом stock AEC в исходную библиотеку и SELinux-правилами для memfd (код в `native/aidl_effect.cpp`, `native/aidl_test.cpp`, `module/` этого не содержит). Эффект открывался и стартовал в `audiohalservice`, ошибок очередей не было — но **обработано 0 сэмплов**: на Android 13+ `RecordThread::addEffectChain_l` даёт входным цепочкам `nullptr` в in/out буфер и только синхронизирует состояние эффекта в HAL; сам звук проходит через DSP в вендорном HAL, а не через FMQ. Программный эффект на входе таким путём данных не получает, поэтому ветка закрыта, а исходники оставлены для экспериментов на устройствах, где входные цепочки отдают буферы.
 
 ## Исходники и сборка
 
@@ -54,14 +61,14 @@ cmake -S . -B build/host -DCMAKE_BUILD_TYPE=Release
 cmake --build build/host
 python tests/check_native.py build/host/noise-bench /path/to/libonnxruntime.dylib
 
-cmake -S . -B build/android \
-  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
-  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
-  -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release
-cmake --build build/android
+# Zygisk-библиотека и zip модуля (пути внутри модуля см. native/zygisk.cpp):
+#   zygisk/arm64-v8a.so, lib/libonnxruntime.so, models/active.onnx
+ANDROID_NDK_HOME=/path/to/ndk ./tools/build_module.sh
+# Другая модель (по умолчанию models/fast_fp32.onnx):
+ACTIVE_MODEL=models/fast_int8.onnx ./tools/build_module.sh
 ```
 
-Для `noise-bench` нужны библиотека `jni/arm64-v8a/libonnxruntime.so` из Maven AAR `com.microsoft.onnxruntime:onnxruntime-android:1.22.0` и модель. Веса и исполняемые артефакты не включены в git.
+`build_module.sh` кладёт готовый архив в `artifacts/NoiseAnd-<version>.zip`; ставится через KernelSU (`ksud module install ...`) и перезагрузку. Модуль требует включённый Zygisk (на тесте — NeoZygisk). Для `noise-bench` нужны библиотека `jni/arm64-v8a/libonnxruntime.so` из Maven AAR `com.microsoft.onnxruntime:onnxruntime-android:1.22.0` (в модуле — как `module/lib/libonnxruntime.so`) и модель. Веса и исполняемые артефакты не включены в git.
 
 ```sh
 noise-bench /path/libonnxruntime.so fast_int8.onnx input.f32 output.f32 5
@@ -69,7 +76,7 @@ noise-bench /path/libonnxruntime.so fast_int8.onnx input.f32 output.f32 5
 noise-bench /path/libonnxruntime.so fast_int8.onnx input.f32 output.f32 -3
 ```
 
-Диагностическое приложение собирается `tools/build_probe.sh` при заданных `JAVA_HOME` и `ANDROID_SDK_ROOT` (build-tools 34.0.0, android-34). Оно не сохраняет и не отправляет звук.
+Диагностическое приложение собирается `tools/build_probe.sh` при заданных `JAVA_HOME` и `ANDROID_SDK_ROOT` (build-tools 34.0.0, android-34). Оно не сохраняет и не отправляет звук. Управление из shell: `am start -n com.davnozdu.noiseand.probe/.ProbeActivity --ez autotest true` (добавить `--ez headset true` для гарнитуры). Проверка модуля в логах: `adb logcat -s NoiseAnd:I` — строки `Hooks installed`, `Capture ready`, `Capture finished ... bypass=0`.
 
 ## Лицензии
 
