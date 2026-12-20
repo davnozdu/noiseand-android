@@ -10,6 +10,7 @@ public class CallProbe {
         System.exit(0);
     }
 
+    static native float[] embedding(short[] pcm);
     private static native long filter(short[] pcm);
 
     static void run(String[] args) throws Exception {
@@ -25,13 +26,19 @@ public class CallProbe {
         for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS))
             if (d.getType() == AudioDeviceInfo.TYPE_TELEPHONY) tx = d;
         System.out.println("telephonyTx=" + (tx == null ? "missing" : tx.getId()));
+        System.out.println("profile="+(Voice.FILE.length()==2048));
+        if (args.length>0 && args[0].equals("files")) {Sample.list();return;}
+        if (args.length>0 && args[0].equals("forget")) {
+            require(!Voice.FILE.exists() || Voice.FILE.delete(),"Delete failed");
+            return;
+        }
         if (args.length == 0 || args[0].equals("status")) return;
         if (args[0].equals("reset")) {
             am.setParameters(MODE+"0");
             return;
         }
-        require(args[0].matches("fixture|selftest|offline|silent|bridge|uplink"),"Invalid command");
-        if (args[0].matches("silent|uplink|bridge")) require(live(am),"No unmuted cellular call");
+        require(args[0].matches("record|import|checkfile|personal|fixture|selftest|offline|silent|bridge|uplink"),"Invalid command");
+        if (args[0].matches("silent|uplink|bridge|personal")) require(live(am),"No unmuted cellular call");
         short[] pcm = new short[640];
         if (!"silent".equals(args[0])) {
             System.load("/data/adb/noise-call/libnoise-call.so");
@@ -56,6 +63,12 @@ public class CallProbe {
                 return;
             }
             filter(pcm);
+        }
+        if (args[0].matches("record|import|checkfile")) {
+            require(am.getMode()==AudioManager.MODE_NORMAL,"Finish the call first");
+            short[] data=args[0].equals("record")?Sample.record(ctx):new Sample().read(args[1]);
+            Voice.enroll(data,!args[0].equals("checkfile"));
+            return;
         }
         if ("selftest".equals(args[0])) {
             long start = SystemClock.elapsedRealtime();
@@ -85,7 +98,8 @@ public class CallProbe {
 
     static void test(Context ctx, AudioManager am, AudioDeviceInfo tx, String cmd) throws Exception {
         boolean offline = cmd.equals("offline");
-        boolean bridge = cmd.equals("bridge");
+        Voice voice=cmd.equals("personal")?new Voice():null;
+        boolean bridge = cmd.equals("bridge") || voice!=null;
         boolean capture = bridge || cmd.equals("uplink");
         boolean playback = !cmd.equals("uplink");
         require(offline || live(am), "No unmuted cellular call");
@@ -148,6 +162,7 @@ public class CallProbe {
                     }
                     if (!armed) java.util.Arrays.fill(pcm,(short)0);
                     else {
+                        if(voice!=null) voice.apply(pcm);
                         quiet=(peak<2 || clean==0)?quiet+1:0;
                         require(quiet<25,"Silent path");
                     }

@@ -1,6 +1,6 @@
 id=noiseand
 name=NoiseAnd · Native microphone denoiser (experimental)
-version=0.2.1
-versionCode=3
+version=0.3.0
+versionCode=4
 author=davnozdu
-description=Fast-DPDFNet noise suppression for Java AudioRecord capture through Zygisk. 40 ms chunks, one CPU thread, no background capture. Covers built-in mic and headsets wired through Android's AudioRecord; MediaRecorder, native AAudio/OpenSL ES and cellular uplink are not covered. ARM64 only.
+description=Native AudioRecord noise suppression. KernelSU WebUI for local speaker enrollment and manual CPH2745 cellular call tests. ARM64, Zygisk.

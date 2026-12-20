@@ -19,12 +19,17 @@ if [ ! -f "$BUILD/arm64-v8a.so" ]; then
 fi
 cmake --build "$BUILD" --target noise-zygisk
 
+sh tools/build_call.sh
 STRIP="$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-strip"
 STAGE=build/module-stage
 rm -rf "$STAGE"
 mkdir -p "$STAGE/zygisk" "$STAGE/lib" "$STAGE/models" artifacts
 cp module/module.prop module/customize.sh module/post-fs-data.sh "$STAGE/"
-cp module/skip_mount "$STAGE/"
+cp module/skip_mount module/uninstall.sh "$STAGE/"
+cp -R module/webroot "$STAGE/"
+mkdir -p "$STAGE/call"
+cp build/call/classes.dex "$BUILD/libnoise-call.so" models/fast_int8.onnx models/speaker.onnx call/run.sh "$STAGE/call/"
+"$STRIP" --strip-debug "$STAGE/call/libnoise-call.so"
 
 cp "$BUILD/arm64-v8a.so" "$STAGE/zygisk/arm64-v8a.so"
 "$STRIP" --strip-debug "$STAGE/zygisk/arm64-v8a.so"

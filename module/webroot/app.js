@@ -1,0 +1,60 @@
+'use strict';
+const el=id=>document.getElementById(id);
+let profile=false, sequence=0;
+function run(action) {
+  if(!/^(status|files|forget|record|personal|bridge|import [A-Za-z0-9_-]+)$/.test(action))
+    throw Error('Недопустимая команда');
+  return new Promise((resolve,reject)=>{
+    const cb='noiseCallback'+(++sequence);
+    window[cb]=(code,out,err)=>{
+      delete window[cb];
+      if(Number(code)===0) resolve(out);
+      else {
+        const log=String(out)+String(err);
+        reject(Error(log.includes('No unmuted')?'Нужен активный звонок с включённым микрофоном.':
+          log.includes('Finish the call')?'Сначала завершите звонок.':
+          /speech|Inconsistent|six seconds/.test(log)?'Недостаточно чистой речи. Попробуйте другую запись.':
+          'Операция не выполнена. Проверьте файл или аудиомаршрут.'));
+      }
+    };
+    window.ksu.exec('sh /data/adb/noise-call/run.sh '+action,'{}',cb);
+  });
+}
+function controls(busy) {
+  document.querySelectorAll('button,select').forEach(e=>e.disabled=busy);
+  el('use').disabled=busy||!el('files').value;
+  el('del').disabled=el('personal').disabled=busy||!profile;
+}
+async function act(action) {
+  controls(true);
+  try {
+    if(action==='files') {
+      const out=await run('files');
+      profile=out.includes('profile=true');
+      const list=el('files');
+      list.replaceChildren();
+      for(const line of out.split(/\r?\n/)) {
+        if(!/^FILE [A-Za-z0-9_-]+$/.test(line)) continue;
+        const key=line.slice(5);
+        const bytes=Uint8Array.from(atob(key.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+        list.add(new Option(new TextDecoder().decode(bytes),key));
+      }
+      if(!list.length) list.add(new Option('Аудиофайлы не найдены',''));
+      el('msg').textContent=profile?'Профиль сохранён на телефоне':'Профиль ещё не создан';
+      return;
+    }
+    const test=action==='personal'||action==='bridge';
+    if(!test && profile && !confirm(action==='forget'?'Удалить профиль?':'Заменить текущий профиль?')) return;
+    el('msg').textContent=test?'Идёт проверка. Говорите обычным голосом.':action==='record'?'Говорите сейчас. Запись займёт 16 секунд.':'Обработка…';
+    await run(action);
+    if(!test) profile=action!=='forget';
+    el('msg').textContent=test?'Тест завершён. Уточните у собеседника, как звучал голос.':
+      profile?'Профиль сохранён на телефоне':'Профиль удалён';
+  } catch(e) { el('msg').textContent=e.message; }
+  finally {controls(false);}
+}
+for(const id of ['record','personal','bridge']) el(id).onclick=()=>act(id);
+el('refresh').onclick=()=>act('files');
+el('use').onclick=()=>act('import '+el('files').value);
+el('del').onclick=()=>act('forget');
+act('files');
