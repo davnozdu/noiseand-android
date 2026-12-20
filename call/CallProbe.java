@@ -96,6 +96,23 @@ public class CallProbe {
         if (!ok) throw new IllegalStateException(message);
     }
 
+    // Keep mute and call-end checks responsive even if the HAL stops consuming frames.
+    static void transfer(AudioManager am,AudioRecord rec,AudioTrack track,short[] pcm) {
+        long deadline=SystemClock.elapsedRealtime()+400;
+        int offset=0;
+        while(offset<pcm.length) {
+            require(live(am),"Call ended or muted");
+            int n=rec!=null ? rec.read(pcm,offset,pcm.length-offset,AudioRecord.READ_NON_BLOCKING)
+                : track.write(pcm,offset,pcm.length-offset,AudioTrack.WRITE_NON_BLOCKING);
+            require(n>=0,rec!=null?"Capture failed":"Playback failed");
+            offset+=n;
+            if(offset<pcm.length) {
+                require(SystemClock.elapsedRealtime()<deadline,rec!=null?"Capture timeout":"Playback timeout");
+                SystemClock.sleep(5);
+            }
+        }
+    }
+
     static void test(Context ctx, AudioManager am, AudioDeviceInfo tx, String cmd) throws Exception {
         boolean offline = cmd.equals("offline");
         Voice voice=cmd.equals("personal")?new Voice():null;
@@ -112,7 +129,8 @@ public class CallProbe {
         AudioTrack track = null;
         AudioRecord rec = null;
         boolean armed = false;
-        int blocks=0, input=0, output=0, quiet=0;
+        int blocks=0, input=0, output=0, delivered=0, sinceSwitch=0;
+        TxGuard guard=new TxGuard();
         try {
             if (playback) {
                 track = new AudioTrack.Builder().setContext(ctx)
@@ -140,7 +158,8 @@ public class CallProbe {
             while (blocks<target) {
                 if (!offline) require(live(am),"Call ended or muted");
                 if (capture) {
-                    require(rec.read(pcm,0,640)==640,"Short read");
+                    if(bridge) transfer(am,rec,null,pcm);
+                    else require(rec.read(pcm,0,640)==640,"Short read");
                     AudioDeviceInfo src=rec.getRoutedDevice();
                     require(src!=null && src.getType()==AudioDeviceInfo.TYPE_TELEPHONY,"Wrong input");
                 } else if (offline) {
@@ -154,25 +173,35 @@ public class CallProbe {
                     require(live(am),"Call ended or muted");
                     AudioDeviceInfo route=track.getRoutedDevice();
                     require(route!=null && route.getId()==tx.getId(),"TX changed");
-                    if (!armed && blocks>=24 && clean>100 && peak>100) {
-                        require(ARMED.createNewFile(),"Watchdog unavailable");
+                    int head=track.getPlaybackHeadPosition();
+                    int action=guard.observe(blocks,peak,clean,head);
+                    if (action!=0 || blocks%5==0)
+                        System.out.println("block="+blocks+" raw="+peak+" clean="+clean+
+                            " head="+head+" active="+guard.active+" action="+action);
+                    if (action==1) {
+                        if (!armed) require(ARMED.createNewFile(),"Watchdog unavailable");
                         armed=true;
+                        sinceSwitch=0;
                         am.setParameters(MODE+"11");
-                        System.out.println("Requested TX replacement");
+                    } else if (action<0) {
+                        am.setParameters(MODE+"0");
                     }
-                    if (!armed) java.util.Arrays.fill(pcm,(short)0);
+                    if (!guard.active) java.util.Arrays.fill(pcm,(short)0);
                     else {
                         if(voice!=null) voice.apply(pcm);
-                        quiet=(peak<2 || clean==0)?quiet+1:0;
-                        require(quiet<25,"Silent path");
+                        if (++sinceSwitch>5 && clean>100) delivered++;
                     }
                 }
-                if (playback) require(track.write(pcm,0,640)==640,"Short write");
+                if (bridge) transfer(am,null,track,pcm);
+                else if (playback) require(track.write(pcm,0,640)==640,"Short write");
                 blocks++;
             }
             System.out.println("blocks="+blocks+" inputPeak="+input+" outputPeak="+output);
             if (capture || offline) require(input>0 && output>0,"No signal");
-            if (bridge) require(armed,"No usable uplink");
+            if (bridge) {
+                System.out.println("signalBlocksAfterSwitch="+delivered);
+                require(armed && delivered>0,"No signal after TX switch");
+            }
             if (playback) {
                 int frames=track.getPlaybackHeadPosition();
                 System.out.println("frames="+frames+" underruns="+track.getUnderrunCount());
@@ -180,7 +209,10 @@ public class CallProbe {
             }
         } finally {
             try {
-                if (armed) am.setParameters(MODE+"0");
+                if (armed) {
+                    am.setParameters(MODE+"0");
+                    System.out.println("TX reset requested at block="+blocks);
+                }
             } finally {
                 if (track!=null) track.release();
                 if (rec!=null) rec.release();

@@ -40,4 +40,11 @@ case "${1:-status}" in
 esac
 limit=22
 if [ "${1:-}" = record ]; then limit=35; fi
+case "${1:-}" in
+    personal|bridge)
+        result=0
+        timeout -k 2 "$limit" app_process /system/bin CallProbe "$1" >last-tx.log 2>&1 || result=$?
+        cat last-tx.log
+        exit "$result" ;;
+esac
 timeout -k 2 "$limit" app_process /system/bin CallProbe "${1:-status}" "${2:-}"
