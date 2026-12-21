@@ -107,10 +107,124 @@ public class CallProbe {
             if (peak==0) throw new IllegalStateException("Zero output");
             return;
         }
-        test(ctx,am,tx,args[0]);
+        if (args[0].matches("bridge|personal")) denoise(ctx,am,args[0].equals("personal")?new Voice():null);
+        else test(ctx,am,tx,args[0]);
     }
 
     static final String MODE = "voice_translation_mode=";
+    static final java.io.File YIELD = new java.io.File("/data/adb/noise-call/yield");
+    static final String MUSIC = "/data/local/tmp/.noiseand_pal_music";
+
+    static final int[] BT={AudioDeviceInfo.TYPE_BLUETOOTH_SCO,AudioDeviceInfo.TYPE_BLE_HEADSET};
+    static boolean bluetooth(AudioDeviceInfo d) {
+        return d!=null && (d.getType()==BT[0] || d.getType()==BT[1]);
+    }
+    // The call's input follows its communication device. A Bluetooth call needs the
+    // headset microphone, never the phone's own (that would send a distant, roomy voice).
+    static AudioDeviceInfo callInput(AudioManager am) {
+        AudioDeviceInfo comm=am.getCommunicationDevice();
+        if(!bluetooth(comm)) return null;
+        for(AudioDeviceInfo d:am.getDevices(AudioManager.GET_DEVICES_INPUTS))
+            if(d.getType()==comm.getType() && d.getAddress().equals(comm.getAddress())) return d;
+        return null;
+    }
+    // Routes with no loudspeaker echo path: earpiece with built-in mic, wired/USB headset,
+    // Bluetooth headset with its own mic.
+    static boolean usable(AudioManager am,AudioRecord rec) {
+        AudioDeviceInfo in=rec.getRoutedDevice(), comm=am.getCommunicationDevice();
+        if(in==null || am.isSpeakerphoneOn()) return false;
+        if(bluetooth(comm)) return bluetooth(in) && in.getType()==comm.getType();
+        int t=in.getType();
+        return t==AudioDeviceInfo.TYPE_BUILTIN_MIC || t==AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            t==AudioDeviceInfo.TYPE_USB_HEADSET;
+    }
+
+    // Measured on CPH2745 (21.12.2026): during a cellular call a separate MIC capture keeps
+    // the raw voice, voice_translation_mode=11 removes the direct voice from the uplink, and
+    // PAL incall-music still reaches the far end. The incall-record tap is not used: it
+    // carries incall-music back (feedback) and only one client can open it.
+    static void denoise(Context ctx,AudioManager am,Voice voice) throws Exception {
+        require("CPH2745".equals(android.os.Build.MODEL) &&
+            "OPLUS_VOICE_TRANSLATION=true".equals(am.getParameters("OPLUS_VOICE_TRANSLATION")),"Unsupported phone");
+        require(live(am),"Call ended or muted");
+        require(!YIELD.exists(),"Line reserved");
+        AudioRecord rec=null;
+        Process music=null;
+        java.io.OutputStream pipe=null;
+        boolean armed=false;
+        int blocks=0, quiet=0, lastLoud=-1000, inputPeak=0, outputPeak=0, delivered=0;
+        int target=automatic?Integer.MAX_VALUE:300;
+        byte[] bytes=new byte[1280];
+        short[] pcm=new short[640];
+        try {
+            rec=new AudioRecord.Builder().setContext(ctx)
+                .setAudioSource(MediaRecorder.AudioSource.MIC)
+                .setAudioFormat(new AudioFormat.Builder().setSampleRate(16000)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()).build();
+            AudioDeviceInfo headset=callInput(am);
+            if(headset!=null) System.out.println("bluetooth input="+headset.getType()+" preferred="+rec.setPreferredDevice(headset));
+            rec.startRecording();
+            require(rec.getRecordingState()==AudioRecord.RECORDSTATE_RECORDING,"Capture failed");
+            music=new ProcessBuilder(MUSIC).redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.INHERIT).start();
+            pipe=music.getOutputStream();
+            if(automatic) watchdog();
+            while(blocks<target) {
+                heartbeat=SystemClock.elapsedRealtime();
+                if(YIELD.exists()) throw new IllegalStateException("Call ended or muted");
+                if(automatic && blocks%5==0 && (!CallWatcher.ALLOW.exists() || !CallWatcher.ENABLED.exists())) break;
+                require(live(am),"Call ended or muted");
+                int n=0;
+                while(n<640) {
+                    int k=rec.read(pcm,n,640-n);
+                    require(k>0,"Capture failed");
+                    n+=k;
+                }
+                long levels=filter(pcm);
+                int raw=(int)(levels>>>32), clean=(int)levels;
+                inputPeak=Math.max(inputPeak,raw);
+                outputPeak=Math.max(outputPeak,clean);
+                if(voice!=null) voice.apply(pcm);
+                // A Bluetooth SCO capture can stay open yet deliver near-silence (peak 3), and
+                // headsets with their own noise reduction also send near-zero in pauses. Arm
+                // only after real input, then keep the line through pauses: switching modes
+                // mid-call is audible. Only 30 s of near-silence (a dead capture; the built-in
+                // mic's floor is far above 64) hands the line back.
+                quiet=raw<64?quiet+1:0;
+                if(raw>300) lastLoud=blocks;
+                require(music.isAlive(),"TX helper stopped");
+                boolean want=blocks>=12 && quiet<750 && usable(am,rec) && (armed || blocks-lastLoud<=25);
+                if(want!=armed) {
+                    if(want && !armed) require(ARMED.exists() || ARMED.createNewFile(),"Watchdog unavailable");
+                    am.setParameters(MODE+(want?"11":"0"));
+                    armed=want;
+                    System.out.println("block="+blocks+" armed="+armed+" raw="+raw+" clean="+clean+
+                        " mic="+rec.getRoutedDevice().getType()+" comm="+
+                        (am.getCommunicationDevice()==null?-1:am.getCommunicationDevice().getType())+" speaker="+am.isSpeakerphoneOn());
+                }
+                if(armed && clean>100) delivered++;
+                if(!armed) java.util.Arrays.fill(pcm,(short)0);
+                for(int i=0;i<640;i++) {bytes[2*i]=(byte)pcm[i];bytes[2*i+1]=(byte)(pcm[i]>>8);}
+                pipe.write(bytes);
+                if(blocks%(automatic?125:25)==0)
+                    System.out.println("block="+blocks+" raw="+raw+" clean="+clean+" armed="+armed);
+                blocks++;
+            }
+            System.out.println("blocks="+blocks+" inputPeak="+inputPeak+" outputPeak="+outputPeak+" speechBlocks="+delivered);
+            if(!automatic) require(inputPeak>0 && delivered>0,"No signal");
+        } finally {
+            try {
+                if(armed || ARMED.exists()) {
+                    am.setParameters(MODE+"0");
+                    System.out.println("TX reset requested at block="+blocks);
+                }
+            } finally {
+                if(pipe!=null) try {pipe.close();} catch(java.io.IOException ignored) {}
+                if(music!=null && !music.waitFor(1,java.util.concurrent.TimeUnit.SECONDS)) music.destroyForcibly();
+                if(rec!=null) rec.release();
+            }
+        }
+    }
     static final java.io.File ARMED = new java.io.File("/data/adb/noise-call/running/armed");
 
     static boolean live(AudioManager am) {

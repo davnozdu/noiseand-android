@@ -49,7 +49,7 @@ final class CallWatcher {
         CallProbe.require("CPH2745".equals(Build.MODEL),"Unsupported phone");
         System.out.println("Listener ready emergency="+emergency()+" connected="+!active().isEmpty());
         am.addOnModeChangedListener(handler::post,mode->{
-            if(mode!=AudioManager.MODE_IN_CALL) {ALLOW.delete();attempted=false;current="";}
+            if(mode!=AudioManager.MODE_IN_CALL) {ALLOW.delete();CallProbe.YIELD.delete();attempted=false;current="";}
             handler.removeCallbacks(check);
             handler.post(check);
         });
@@ -60,11 +60,12 @@ final class CallWatcher {
         handler.removeCallbacks(check);
         try {
             if(am.getMode()!=AudioManager.MODE_IN_CALL) {
-                ALLOW.delete();attempted=false;current="";
+                ALLOW.delete();CallProbe.YIELD.delete();attempted=false;current="";
                 return;
             }
             handler.postDelayed(check,worker!=null && worker.isAlive()?5000:1000);
-            if(!ENABLED.isFile() || am.isMicrophoneMute() || emergency()) {
+            // The answering machine owns incall-music while it plays a greeting.
+            if(!ENABLED.isFile() || CallProbe.YIELD.exists() || am.isMicrophoneMute() || emergency()) {
                 ALLOW.delete();attempted=false;
                 return;
             }

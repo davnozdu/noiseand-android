@@ -17,5 +17,5 @@ for f in run.sh libnoise-call.so classes.dex fast_int8.onnx speaker.onnx; do
     ln -sfn "$MODDIR/call/$f" "$BASE/$f" || exit 1
 done
 # No diagnostic process can survive a reboot.
-rm -f "$BASE/running/armed" "$BASE/profile.bin.tmp"
+rm -f "$BASE/running/armed" "$BASE/profile.bin.tmp" "$BASE/yield"
 rmdir "$BASE/running" 2>/dev/null || true

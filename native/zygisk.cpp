@@ -279,6 +279,13 @@ public:
         if(args->uid<10000) {
             api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);return;
         }
+        // An app zygote (android:useAppZygote, e.g. Telegram, Instagram) forks further
+        // processes itself. Its fork path aborts on any fd outside the zygote allowlist,
+        // so the exempted ORT fd and companion socket would kill it ("Not allowlisted").
+        // It never records audio, so skip it entirely.
+        if(args->is_child_zygote && *args->is_child_zygote) {
+            api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);return;
+        }
         int dir=api->getModuleDir();
         if(dir<0) {api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);return;}
         int libfd=openat(dir,"lib/libonnxruntime.so",O_RDONLY|O_CLOEXEC);

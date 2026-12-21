@@ -46,8 +46,13 @@ bool different(const VoiceVector& voice) {
 }
 
 struct Client {Request req{}; size_t used=0; long long last=0;};
+// Every app process holds a socket, so each answer is one bit about the stored profile.
+// A capture asks every ~800 ms; refuse faster callers per socket, and cap the total
+// rate across sockets so many processes cannot pool their queries.
+constexpr long long clientInterval=600, globalInterval=150;
 void serve(int poller) {
     std::unordered_map<int,Client> clients;
+    long long lastAnswer=0;
     epoll_event events[16];
     for(;;) {
         int n=epoll_wait(poller,events,16,-1);
@@ -62,8 +67,8 @@ void serve(int poller) {
                 if(c.used<sizeof(Request)) continue;
                 c.used=0;
                 long long t=now();
-                if(t-c.last>=250) {
-                    c.last=t;
+                if(t-c.last>=clientInterval && t-lastAnswer>=globalInterval) {
+                    c.last=lastAnswer=t;
                     Reply reply{c.req.id,different(c.req.voice)?1u:0u};
                     if(send(fd,&reply,sizeof(reply),MSG_DONTWAIT|MSG_NOSIGNAL)==sizeof(reply)) continue;
                 } else {

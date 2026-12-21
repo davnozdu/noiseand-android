@@ -41,6 +41,16 @@ case "${1:-status}" in
     trap 'exit 1' HUP TERM INT
     ;;
 esac
+# PAL needs the /data/local/tmp linker namespace; stage the incall-music writer there.
+stage_music() {
+    src=/data/adb/modules/noiseand/call/pal_music
+    dst=/data/local/tmp/.noiseand_pal_music
+    if [ ! -x "$dst" ] || ! cmp -s "$src" "$dst"; then
+        cp -f "$src" "$dst.tmp" && chmod 755 "$dst.tmp" &&
+            chcon u:object_r:shell_data_file:s0 "$dst.tmp" && mv -f "$dst.tmp" "$dst"
+    fi
+}
+case "${1:-}" in auto|bridge|personal) stage_music ;; esac
 limit=22
 if [ "${1:-}" = record ]; then limit=35; fi
 case "${1:-}" in
