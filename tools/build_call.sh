@@ -13,6 +13,6 @@ echo "$hash  $model" | shasum -a 256 -c -
 out=build/call
 mkdir -p "$out"
 jar="$ANDROID_SDK_ROOT/platforms/android-34/android.jar"
-"$JAVA_HOME/bin/javac" --release 11 -classpath "$jar" -d "$out" call/CallProbe.java call/Voice.java call/Sample.java call/TxGuard.java
-"$ANDROID_SDK_ROOT/build-tools/34.0.0/d8" --min-api 34 --lib "$jar" --output "$out" "$out/CallProbe.class" "$out/Voice.class" "$out/Sample.class" "$out/TxGuard.class"
+"$JAVA_HOME/bin/javac" --release 11 -classpath "$jar" -d "$out" call/CallProbe.java call/Voice.java call/Sample.java call/TxGuard.java call/CallWatcher.java
+"$ANDROID_SDK_ROOT/build-tools/34.0.0/d8" --min-api 34 --lib "$jar" --output "$out" "$out/CallProbe.class" "$out/Voice.class" "$out/Sample.class" "$out/TxGuard.class" "$out/CallWatcher.class"
 cmake --build build/android --target noise-call

@@ -25,7 +25,7 @@ STAGE=build/module-stage
 rm -rf "$STAGE"
 mkdir -p "$STAGE/zygisk" "$STAGE/lib" "$STAGE/models" artifacts
 cp module/module.prop module/customize.sh module/post-fs-data.sh "$STAGE/"
-cp module/skip_mount module/uninstall.sh "$STAGE/"
+cp module/service.sh module/skip_mount module/uninstall.sh "$STAGE/"
 cp -R module/webroot "$STAGE/"
 mkdir -p "$STAGE/call"
 cp build/call/classes.dex "$BUILD/libnoise-call.so" models/fast_int8.onnx models/speaker.onnx call/run.sh "$STAGE/call/"

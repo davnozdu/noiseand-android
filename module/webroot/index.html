@@ -13,7 +13,7 @@ select{max-width:100%;border:1px solid #5b717c;background:#131d22}button:disable
 .primary{color:#102721;background:#83deca;font-weight:600}#del{background:none;color:#f6aba6}#msg{position:sticky;top:0;background:#10171b;padding:12px 0;color:#9ce7d7;font-weight:500;overflow-wrap:anywhere}
 </style></head>
 <body>
-<header>NoiseAnd <small>0.4.2</small></header>
+<header>NoiseAnd <small>0.5.0</small></header>
 <h1>Профиль голоса</h1>
 <div id="msg" role="status">Проверяем профиль…</div>
 <section><h2>Распознавание в приложениях</h2>
@@ -28,7 +28,10 @@ select{max-width:100%;border:1px solid #5b717c;background:#131d22}button:disable
 <select aria-label="Файл из Загрузок" id="files"></select>
 <button id="refresh">Обновить список</button>
 <button id="use" class="primary">Создать профиль из файла</button></section>
-<section><h2>Тест сотового звонка</h2>
+<section><h2>Сотовые звонки</h2>
+<p>Экспериментальный режим для CPH2745. Фильтр запускается при соединении. Голосовой профиль используется, если включено распознавание в приложениях. При пропадании голоса отключите автозапуск.</p>
+<button id="auto" role="switch" aria-checked="false">Проверяем…</button></section>
+<section><h2>Ручная проверка</h2>
 <p>Только CPH2745. Во время обычного звонка отключите перевод Oplus. Говорите сразу после запуска. Возможны эхо и пропуски. Тест завершится примерно через 12 секунд.</p>
 <button id="personal">Проверить с профилем</button>
 <button id="bridge">Проверить без профиля</button>

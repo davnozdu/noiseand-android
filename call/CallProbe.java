@@ -6,19 +6,44 @@ import android.os.SystemClock;
 public class CallProbe {
     public static void main(String[] args) throws Exception {
         try { run(args); }
-        catch (Throwable t) { t.printStackTrace(); System.exit(1); }
+        catch (Throwable t) { t.printStackTrace(); System.exit(automatic && "Call ended or muted".equals(t.getMessage())?10:1); }
         System.exit(0);
     }
 
     static native float[] embedding(short[] pcm);
     private static native long filter(short[] pcm);
 
+    static boolean automatic;
+    static volatile long heartbeat;
+    static void watchdog() {
+        heartbeat=SystemClock.elapsedRealtime();
+        Thread thread=new Thread(()->{
+            while(true) {
+                SystemClock.sleep(500);
+                if(SystemClock.elapsedRealtime()-heartbeat>3000) {
+                    // run.sh resets Oplus TX from a separate process on exit.
+                    Runtime.getRuntime().halt(12);
+                }
+            }
+        },"TxWatchdog");
+        thread.setDaemon(true);
+        thread.start();
+    }
     static void run(String[] args) throws Exception {
         Looper.prepareMainLooper();
         Class<?> at = Class.forName("android.app.ActivityThread");
         Object thread = at.getMethod("systemMain").invoke(null);
         Context ctx = (Context) at.getMethod("getSystemContext").invoke(thread);
         AudioManager am = ctx.getSystemService(AudioManager.class);
+        if(args.length>0 && args[0].equals("watch")) {
+            new CallWatcher(ctx,am).start();
+            return;
+        }
+        automatic=args.length>0 && args[0].equals("auto");
+        if(automatic) {
+            CallProbe.require(CallWatcher.ENABLED.exists() && CallWatcher.ALLOW.exists(),"Disabled");
+            args[0]=Voice.FILE.isFile() && new java.io.File("/data/adb/noise-call/global.enabled").exists()?"personal":"bridge";
+        }
         System.out.println("mode=" + am.getMode());
         for (String key : new String[]{"OPLUS_VOICE_TRANSLATION","get_block_vocal_prominence_status"})
             System.out.println(key+" -> "+am.getParameters(key));
@@ -154,8 +179,11 @@ public class CallProbe {
                 rec.startRecording();
                 require(rec.getRecordingState()==AudioRecord.RECORDSTATE_RECORDING,"Capture failed");
             }
-            int target=bridge?300:capture?100:50;
+            int target=automatic?Integer.MAX_VALUE:bridge?300:capture?100:50;
+            if(automatic) watchdog();
             while (blocks<target) {
+                if(automatic) heartbeat=SystemClock.elapsedRealtime();
+                if(automatic && blocks%5==0 && (!CallWatcher.ALLOW.exists() || !CallWatcher.ENABLED.exists())) break;
                 if (!offline) require(live(am),"Call ended or muted");
                 if (capture) {
                     if(bridge) transfer(am,rec,null,pcm);
@@ -175,7 +203,7 @@ public class CallProbe {
                     require(route!=null && route.getId()==tx.getId(),"TX changed");
                     int head=track.getPlaybackHeadPosition();
                     int action=guard.observe(blocks,peak,clean,head);
-                    if (action!=0 || blocks%5==0)
+                    if (action!=0 || blocks%(automatic?125:5)==0)
                         System.out.println("block="+blocks+" raw="+peak+" clean="+clean+
                             " head="+head+" active="+guard.active+" action="+action);
                     if (action==1) {
