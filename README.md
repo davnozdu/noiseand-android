@@ -1,5 +1,7 @@
 # NoiseAnd Android
 
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-%D0%BE%D1%82%20%245-EA4AAA?labelColor=24292f&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/davnozdu) [![PayPal](https://img.shields.io/badge/PayPal-%D0%BF%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D1%82%D1%8C%20%D0%BF%D1%80%D0%BE%D0%B5%D0%BA%D1%82-00457C?labelColor=0070ba&logo=paypal&logoColor=white)](https://paypal.me/davnozdu) [![ЮMoney](https://davnozdu.github.io/support/badges/yoomoney.svg)](https://yoomoney.ru/to/41001241988579)
+
 Экспериментальное нативное шумоподавление микрофона Android на основе [fast-dpdfnet](https://github.com/suyash-singh101/fast-dpdfnet) и [Ceva DPDFNet](https://huggingface.co/Ceva-IP/DPDFNet).
 
 **Версия 0.6.0.** Эффект встроен в `AudioRecord.read` через Zygisk и проверен на физическом ARM64-телефоне (Android 17, Qualcomm SM8850): встроенный микрофон обрабатывается в реальном времени, звук не пропадает, `bypass=0`. Диагностический APK проходит все четыре режима чтения (16 кГц short, 48 кГц byte, 44,1 кГц float, VOICE_COMMUNICATION). Это не универсальный фильтр: `MediaRecorder`, native AAudio/OpenSL ES и сотовый uplink не охвачены.
@@ -281,3 +283,11 @@ skipped=0 и bypass=0. Наличие модели в процессе не га
 синтетической речи PCM16 LE mono 16 кГц. Проверка требует профиль, использует
 локальный AudioTrack с нулевой громкостью и моделирует решения TxGuard.
 Она не вызывает переключение режима Oplus и не проверяет модем.
+
+## Поддержать проект
+
+Проект делается в свободное время и бесплатно. Если он сэкономил вам время — можно отблагодарить:
+
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-%D0%BE%D1%82%20%245-EA4AAA?labelColor=24292f&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/davnozdu) [![PayPal](https://img.shields.io/badge/PayPal-%D0%BF%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D1%82%D1%8C%20%D0%BF%D1%80%D0%BE%D0%B5%D0%BA%D1%82-00457C?labelColor=0070ba&logo=paypal&logoColor=white)](https://paypal.me/davnozdu) [![ЮMoney](https://davnozdu.github.io/support/badges/yoomoney.svg)](https://yoomoney.ru/to/41001241988579)
+
+Спонсорство по желанию: код и релизы остаются открытыми для всех.
