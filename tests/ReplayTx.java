@@ -36,18 +36,18 @@ public class ReplayTx {
             track.play();
             for(int i=0;i<8;i++) track.write(pcm,0,640);
             int starts=0, drops=0, signal=0;
-            for(int i=0;i<300;i++) {
+            for(int i=0;i<450;i++) {
                 CallProbe.require(am.getMode()==AudioManager.MODE_NORMAL &&
                     track.getRoutedDevice().getType()!=AudioDeviceInfo.TYPE_TELEPHONY,"Route");
                 src.position((i%150)*640);
                 src.get(pcm);
                 if(i>=70 && i<105) Arrays.fill(pcm,(short)8);
-                if(i>=125 && i<155) Arrays.fill(pcm,(short)0);
+                if((i>=125 && i<155) || (i>=275 && i<305)) Arrays.fill(pcm,(short)0);
                 long peaks=(Long)filter.invoke(null,pcm);
                 int action=guard.observe(i,(int)(peaks>>>32),(int)peaks,track.getPlaybackHeadPosition());
                 if(action!=0) System.out.println("block="+i+" action="+action);
                 if(action==1) { starts++; signal=0; }
-                if(action<0) { drops++; CallProbe.require(i==149,"Unexpected fallback"); }
+                if(action<0) { drops++; CallProbe.require(i==149 || i==299,"Unexpected fallback"); }
                 if(guard.active) {
                     voice.apply(pcm);
                     for(short v:pcm) if(Math.abs(v)>100) {signal++;break;}
@@ -55,7 +55,7 @@ public class ReplayTx {
                 CallProbe.require(track.write(pcm,0,640)==640,"Write");
             }
             System.out.println("starts="+starts+" drops="+drops+" signal="+signal+" underruns="+track.getUnderrunCount());
-            CallProbe.require(starts==2 && drops==1 && guard.active && signal>10,"Recovery failed");
+            CallProbe.require(starts==3 && drops==2 && guard.active && signal>10,"Recovery failed");
         } finally {track.release();}
     }
 }

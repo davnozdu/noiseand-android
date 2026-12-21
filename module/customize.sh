@@ -1,5 +1,5 @@
 #!/system/bin/sh
-ui_print "NoiseAnd 0.5.0: ARM64 Java AudioRecord processing"
+ui_print "NoiseAnd 0.5.1: ARM64 Java AudioRecord processing"
 ui_print "Requires Zygisk. Cellular auto mode is optional in KernelSU WebUI on CPH2745."
 if [ "$ARCH" != "arm64" ]; then
     abort "Only arm64 is supported."
