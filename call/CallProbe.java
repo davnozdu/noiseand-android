@@ -1,5 +1,6 @@
 import android.content.Context;
 import android.media.*;
+import android.media.audiofx.AcousticEchoCanceler;
 import android.os.Looper;
 import android.os.SystemClock;
 
@@ -128,15 +129,29 @@ public class CallProbe {
             if(d.getType()==comm.getType() && d.getAddress().equals(comm.getAddress())) return d;
         return null;
     }
-    // Routes with no loudspeaker echo path: earpiece with built-in mic, wired/USB headset,
-    // Bluetooth headset with its own mic.
-    static boolean usable(AudioManager am,AudioRecord rec) {
+    // The earpiece leaks into the built-in mic, so that route needs echo cancellation. Headsets
+    // have no such path. Loudspeaker calls always stay on the stock voice path.
+    static boolean usable(AudioManager am,AudioRecord rec,boolean cancelled) {
         AudioDeviceInfo in=rec.getRoutedDevice(), comm=am.getCommunicationDevice();
-        if(in==null || am.isSpeakerphoneOn()) return false;
-        if(bluetooth(comm)) return bluetooth(in) && in.getType()==comm.getType();
-        int t=in.getType();
-        return t==AudioDeviceInfo.TYPE_BUILTIN_MIC || t==AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-            t==AudioDeviceInfo.TYPE_USB_HEADSET;
+        return in!=null && allowed(in.getType(),comm==null?-1:comm.getType(),am.isSpeakerphoneOn(),cancelled);
+    }
+    static boolean allowed(int in,int comm,boolean speaker,boolean cancelled) {
+        if(speaker || comm==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) return false;
+        if(comm==BT[0] || comm==BT[1]) return in==comm;
+        if(in==AudioDeviceInfo.TYPE_BUILTIN_MIC) return cancelled;
+        return in==AudioDeviceInfo.TYPE_WIRED_HEADSET || in==AudioDeviceInfo.TYPE_USB_HEADSET;
+    }
+    static AcousticEchoCanceler canceller(AudioRecord rec) {
+        AcousticEchoCanceler aec=null;
+        try {
+            aec=AcousticEchoCanceler.create(rec.getAudioSessionId());
+            if(aec!=null) {
+                aec.setEnabled(true);
+                if(aec.getEnabled()) return aec;
+            }
+        } catch(RuntimeException e) {System.out.println("aec failed: "+e);}
+        if(aec!=null) aec.release();
+        return null;
     }
 
     // Measured on CPH2745 (21.12.2026): during a cellular call a separate MIC capture keeps
@@ -149,6 +164,7 @@ public class CallProbe {
         require(live(am),"Call ended or muted");
         require(!YIELD.exists(),"Line reserved");
         AudioRecord rec=null;
+        AcousticEchoCanceler aec=null;
         Process music=null;
         java.io.OutputStream pipe=null;
         boolean armed=false;
@@ -157,11 +173,15 @@ public class CallProbe {
         byte[] bytes=new byte[1280];
         short[] pcm=new short[640];
         try {
+            // VOICE_COMMUNICATION maps to PAL VOIP_TX, whose echo reference is the active output
+            // device. Raw MIC has none and sent the far end its own voice back (22.12.2026).
+            AudioDeviceInfo headset=callInput(am);
             rec=new AudioRecord.Builder().setContext(ctx)
-                .setAudioSource(MediaRecorder.AudioSource.MIC)
+                .setAudioSource(headset!=null?MediaRecorder.AudioSource.MIC:MediaRecorder.AudioSource.VOICE_COMMUNICATION)
                 .setAudioFormat(new AudioFormat.Builder().setSampleRate(16000)
                     .setChannelMask(AudioFormat.CHANNEL_IN_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()).build();
-            AudioDeviceInfo headset=callInput(am);
+            if(headset==null) aec=canceller(rec);
+            System.out.println("source="+rec.getAudioSource()+" aec="+(aec!=null));
             if(headset!=null) System.out.println("bluetooth input="+headset.getType()+" preferred="+rec.setPreferredDevice(headset));
             rec.startRecording();
             require(rec.getRecordingState()==AudioRecord.RECORDSTATE_RECORDING,"Capture failed");
@@ -193,7 +213,7 @@ public class CallProbe {
                 quiet=raw<64?quiet+1:0;
                 if(raw>300) lastLoud=blocks;
                 require(music.isAlive(),"TX helper stopped");
-                boolean want=blocks>=12 && quiet<750 && usable(am,rec) && (armed || blocks-lastLoud<=25);
+                boolean want=blocks>=12 && quiet<750 && usable(am,rec,aec!=null && aec.getEnabled()) && (armed || blocks-lastLoud<=25);
                 if(want!=armed) {
                     if(want && !armed) require(ARMED.exists() || ARMED.createNewFile(),"Watchdog unavailable");
                     am.setParameters(MODE+(want?"11":"0"));
@@ -221,6 +241,7 @@ public class CallProbe {
             } finally {
                 if(pipe!=null) try {pipe.close();} catch(java.io.IOException ignored) {}
                 if(music!=null && !music.waitFor(1,java.util.concurrent.TimeUnit.SECONDS)) music.destroyForcibly();
+                if(aec!=null) aec.release();
                 if(rec!=null) rec.release();
             }
         }
