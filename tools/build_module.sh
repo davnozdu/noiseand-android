@@ -27,6 +27,8 @@ mkdir -p "$STAGE/zygisk" "$STAGE/lib" "$STAGE/models" artifacts
 cp module/module.prop module/customize.sh module/post-fs-data.sh "$STAGE/"
 cp module/service.sh module/skip_mount module/uninstall.sh "$STAGE/"
 cp -R module/webroot "$STAGE/"
+cp LICENSE "$STAGE/"
+cp -R licenses "$STAGE/"
 mkdir -p "$STAGE/call"
 cp build/call/classes.dex "$BUILD/libnoise-call.so" models/fast_int8.onnx models/speaker.onnx call/run.sh "$STAGE/call/"
 cp "$BUILD/pal-music" "$STAGE/call/pal_music"

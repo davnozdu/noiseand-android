@@ -187,14 +187,24 @@ struct Stream::Impl {
     Engine engine;
     Resampler down,up;
     std::array<float,640> in{},clean{};
-    // Fixed 40ms queue delay, plus model and FIR delays. Max supported SR 96k.
+    // Processed speech not read yet. A read whose size is a multiple of 40 ms gets it with no
+    // queue delay at all; other sizes settle at the least delay they need, up to 40 ms.
     std::array<float,streamQueueSize> queue{};
     size_t rd=0,wr=0,count=0,fill=0;
     // Interleaved frame carried across calls when a read splits a frame.
     int phase=0;float acc=0,y=0;
+    size_t delay=0;
     Impl(std::shared_ptr<Model> m,int rate,int channels)
         :sr((checkLayout(rate,channels),rate)),ch(channels),engine(std::move(m)),down(rate,16000),up(16000,rate) {
-        count=wr=streamPrefill(rate);
+    }
+    // Speech for `need` frames is missing: silence goes before what is queued. A second lack
+    // means uneven reads, which get the whole block at once instead of many small gaps.
+    void wait(size_t need) {
+        size_t lack=need-count,full=streamPrefill(sr);
+        if(delay&&delay+lack<full) lack=full-delay;
+        if(count+lack>queue.size()) throw std::runtime_error("Capture queue overflow");
+        delay+=lack;count+=lack;
+        while(lack--) {rd=(rd+queue.size()-1)%queue.size();queue[rd]=0;}
     }
     void push(float v) {
         if(count==queue.size()) throw std::runtime_error("Capture queue overflow");
@@ -221,21 +231,27 @@ struct Stream::Impl {
     }
     void process(void* data,size_t n,int format) {
         if(format!=1&&format!=4&&format!=2) throw std::runtime_error("Unsupported PCM format");
-        for(size_t i=0;i<n;i++) {
-            // The output of a frame never depends on that frame's input (the queue holds
-            // a whole block), so it can be popped before the frame is complete.
-            if(phase==0) {y=std::clamp(pop(),-1.0f,0.999969f);acc=0;}
-            if(format==1) {
-                auto* s=static_cast<int16_t*>(data)+i;
-                acc+=*s/32768.0f;*s=int16_t(std::lrint(y*32768));
-            } else if(format==2) {
-                auto* s=static_cast<uint8_t*>(data)+i;
-                acc+=(*s-128)/128.0f;*s=uint8_t(std::clamp(int(std::lrint(y*128+128)),0,255));
-            } else {
-                auto* s=static_cast<float*>(data)+i;
-                acc+=*s;*s=y;
+        // Whole blocks at a time, as many as the queue holds with room to spare at any rate.
+        const size_t block=streamPrefill(sr),part=std::max<size_t>(1,streamQueueSize/2/block)*block*ch;
+        for(size_t from=0;from<n;from+=part) {
+            size_t end=std::min(n,from+part);
+            int first=phase;
+            for(size_t i=from;i<end;i++) {
+                if(format==1) acc+=static_cast<int16_t*>(data)[i]/32768.0f;
+                else if(format==2) acc+=(static_cast<uint8_t*>(data)[i]-128)/128.0f;
+                else acc+=static_cast<float*>(data)[i];
+                if(++phase==ch) {phase=0;mono(acc/ch);acc=0;}
             }
-            if(++phase==ch) {phase=0;mono(acc/ch);}
+            // Frames begun in this part; one begun earlier goes on with its own value.
+            size_t begun=(size_t(first)+(end-from)+ch-1)/ch-(first?1:0);
+            if(count<begun) wait(begun);
+            for(size_t i=from;i<end;i++) {
+                if(first==0) y=std::clamp(pop(),-1.0f,0.999969f);
+                if(format==1) static_cast<int16_t*>(data)[i]=int16_t(std::lrint(y*32768));
+                else if(format==2) static_cast<uint8_t*>(data)[i]=uint8_t(std::clamp(int(std::lrint(y*128+128)),0,255));
+                else static_cast<float*>(data)[i]=y;
+                if(++first==ch) first=0;
+            }
         }
     }
 };

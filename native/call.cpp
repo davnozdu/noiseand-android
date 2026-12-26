@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "boost.h"
 #include <jni.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -43,7 +44,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_CallProbe_filter(JNIEnv* env, jclass, js
             inputPeak=std::max(inputPeak,std::abs(int(data[i])));
             in[i]=data[i]/32768.f;
         }
-        engine.process(in,out);
+        {noise::Fast fast;engine.process(in,out);}
         for (int i=0;i<640;i++) {
             data[i]=std::lrintf(std::clamp(out[i],-1.f,32767.f/32768)*32768);
             outputPeak=std::max(outputPeak,std::abs(int(data[i])));

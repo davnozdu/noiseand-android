@@ -1,6 +1,7 @@
 #!/system/bin/sh
-ui_print "NoiseAnd 0.6.1: ARM64 Java AudioRecord processing"
-ui_print "Requires Zygisk. Cellular auto mode is optional in KernelSU WebUI on CPH2745."
+ui_print "NoiseAnd 0.7.0-beta: шумоподавление микрофона"
+ui_print "Нужен Zygisk. Перезагрузите телефон, затем откройте"
+ui_print "страницу модуля и запишите образец голоса."
 if [ "$ARCH" != "arm64" ]; then
     abort "Only arm64 is supported."
 fi

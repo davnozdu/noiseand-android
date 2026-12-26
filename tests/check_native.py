@@ -4,6 +4,7 @@ Usage: python tests/check_native.py build/host/noise-bench /path/to/libonnxrunti
 """
 import sys, subprocess, wave, json
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'upstream/src'))
 from fast_dpdfnet import FastDPDFNet
@@ -35,22 +36,28 @@ for name in ['fast_fp32','fast_int8']:
     assert export_snr>(100 if name=='fast_fp32' else 30),(name,export_snr)
     report[name]={'native_python_snr_db':native_snr,'export_baseline_snr_db':export_snr,'max_native_error':float(abs(reference-got).max())}
 
-for rate in (8000,16000,44100,48000,96000):
-    # Test arbitrary boundaries, including stereo and fractional resampling.
+def layout(rate,channels):
+    # Reads of 40 or 80 ms carry no queue delay; any other size only shifts the same sound, by 40 ms at most.
     n=int(audio.size*rate/16000)
     signal=np.interp(np.arange(n)*16000/rate,np.arange(audio.size),audio).astype(np.float32)
-    for channels in (1,2):
-        path=art/f'test-{rate}-{channels}.f32';np.repeat(signal,channels).tofile(path)
-        outputs=[]
-        # Negative size: raw sample count per call, splitting interleaved frames for stereo.
-        for size in ('137','640','-411'):
-            out=art/f'test-{rate}-{channels}-{size}.f32'
-            subprocess.run([exe,lib,str(root/'models/fast_int8.onnx'),str(path),str(out),'1',str(rate),str(channels),size],check=True)
-            outputs.append(np.fromfile(out,np.float32))
-        assert outputs[0].size==n*channels and np.isfinite(outputs[0]).all()
-        for other in outputs[1:]:np.testing.assert_array_equal(outputs[0],other)
-        if channels==2:np.testing.assert_array_equal(outputs[0][::2],outputs[0][1::2])
-report['streaming']='10 rate/channel configurations; exact chunk boundary invariance, including split frames'
+    path=art/f'test-{rate}-{channels}.f32';np.repeat(signal,channels).tofile(path)
+    def run(size):
+        out=art/f'test-{rate}-{channels}-{size}.f32'
+        subprocess.run([exe,lib,str(root/'models/fast_int8.onnx'),str(path),str(out),'1',str(rate),str(channels),str(size)],check=True)
+        got=np.fromfile(out,np.float32);assert got.size==n*channels and np.isfinite(got).all()
+        if channels==2:np.testing.assert_array_equal(got[::2],got[1::2])
+        return got[::channels]
+    block=rate*40//1000
+    base=run(block);np.testing.assert_array_equal(base,run(block*2))
+    if rate==16000:np.testing.assert_array_equal(base,np.fromfile(art/'fast_int8_native.f32',np.float32))
+    m=n//2
+    # Negative size: raw sample count per call, splitting interleaved frames for stereo.
+    for size in (rate//10,137,-411,0):
+        got=run(size)
+        assert any(np.array_equal(got[m:],base[m-d:n-d]) for d in range(block+2)),(rate,channels,size)
+with ThreadPoolExecutor(4) as pool:
+    list(pool.map(lambda x:layout(*x),[(r,c) for r in (8000,16000,44100,48000,96000) for c in (1,2)]))
+report['streaming']='10 rate/channel configurations; no queue delay at 40/80 ms reads, at most 40 ms otherwise, same sound'
 drift=root/'build/host/noise-resampler-test'
 if drift.exists():
     subprocess.run([str(drift),'6'],check=True)

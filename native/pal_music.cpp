@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <vector>
 #include "resampler.h"
+#include "surplus.h"
 #include "third_party/pal/PalDefs.h"
 
 namespace {
@@ -106,6 +107,8 @@ int main() {
     out.reserve(960 * 2 + 16);
     long blocks = 0, underruns = 0, drops = 0;
     bool started = false;
+    noise::Surplus surplus(block16);
+    size_t left = 0;
     int result = 0;
     for (;;) {
         size_t got = 0;
@@ -122,8 +125,14 @@ int main() {
             got = std::min(fill, block16);
             for (size_t i = 0; i < got; i++) frame[i] = ring[(head + i) % capacity];
             head = (head + got) % capacity; fill -= got;
+            left = fill;
         }
-        if (got < block16) { ++underruns; std::fill(frame.begin() + got, frame.end(), 0); }
+        if (got < block16) { ++underruns; surplus.dry(); std::fill(frame.begin() + got, frame.end(), 0); }
+        else {
+            int peak = 0;
+            for (int16_t s : frame) peak = std::max(peak, std::abs(int(s)));
+            if (surplus.skip(left, peak < 100)) continue;
+        }
         out.clear();
         for (int16_t s : frame) up.push(limit(s / 32768.0f), [&](float v) {
             int16_t y = int16_t(std::lrint(std::clamp(v, -1.0f, 0.99997f) * 32768));
@@ -138,7 +147,7 @@ int main() {
         }
         if (result) break;
         if (++blocks % 250 == 0)
-            printf("music: blocks=%ld underruns=%ld drops=%ld\n", blocks, underruns, drops);
+            printf("music: blocks=%ld underruns=%ld drops=%ld trimmed=%ld queued_ms=%zu\n", blocks, underruns, drops, surplus.trimmed, left / 16);
     }
     palStop(stream);
     palClose(stream);

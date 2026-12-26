@@ -2,6 +2,7 @@
 #include "third_party/zygisk.hpp"
 #include "engine.h"
 #include "match.h"
+#include "boost.h"
 #include <android/dlext.h>
 #include <android/log.h>
 #include <dlfcn.h>
@@ -199,7 +200,7 @@ bool run(State& state,void* pcm,size_t bytes) {
     int internalFmt=fmt==2?1:fmt==3?2:4;
     try {
         auto t=std::chrono::steady_clock::now();
-        state.stream->process(pcm,bytes/size,internalFmt);
+        {noise::Fast fast;state.stream->process(pcm,bytes/size,internalFmt);}
         state.processingMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();
         state.samples+=bytes/size;
         return true;

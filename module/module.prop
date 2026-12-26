@@ -1,6 +1,6 @@
 id=noiseand
-name=NoiseAnd · Native microphone denoiser (experimental)
-version=0.6.1
-versionCode=12
+name=NoiseAnd · шумоподавление микрофона (бета)
+version=0.7.0-beta
+versionCode=14
 author=davnozdu
-description=Native AudioRecord noise suppression with optional global speaker matching. KernelSU WebUI for local speaker enrollment and automatic CPH2745 cellular processing (experimental). ARM64, Zygisk.
+description=Убирает шум из микрофона в приложениях, а с образцом вашего голоса приглушает чужие голоса. После установки перезагрузите телефон, затем откройте страницу модуля и запишите голос. Обычные звонки только на CPH2745, экспериментально. ARM64, Zygisk.
